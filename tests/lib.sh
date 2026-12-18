@@ -6,7 +6,7 @@ UNIT="g9-api-test g9-stream-test g9-inkstream-test g9-inktools-test g9-grammar-t
 FAILS=0
 
 res() {   # res NAME PASS|FAIL DETAIL: a FAIL that tests/waivers.txt lists (unexpired) becomes WAIVED
-  local name=$1 st=$2; shift 2; local d="$*"
+  local name=$1 st=$2 w; shift 2; local d="$*"   # w local: the D and E loops call res inside their own "for w"
   if [ "$st" = FAIL ] && w=$(waiver "$name"); then st=WAIVED; d="$d [waiver: $w]"; fi
   [ "$st" = FAIL ] && FAILS=$((FAILS + 1)) && echo 1 >> "$OUT/.fails"
   printf '%-6s %s: %s\n' "$st" "$name" "$d" | tee -a "$OUT/SUMMARY.txt"
