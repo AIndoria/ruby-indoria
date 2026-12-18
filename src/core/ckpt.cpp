@@ -350,6 +350,33 @@ bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<Sta
             it = items_.erase(it);
         } else ++it;
     }
+    // Packet E. Keep the earlier state and its original row layout. Only trim
+    // when this avoids at least one whole eviction without touching the hit
+    // reserved by the caller. No copying, shrinking or repacking of KV rows.
+    if (getenv("G9_INK_TRIM") && atoi(getenv("G9_INK_TRIM")) == 1 &&
+        pinned_ == budget_ && progress && pts.size() <= 2) {
+        const size_t demand = (chunks(rb) + pts.size() * chunks(per_)) * chunk_;
+        const size_t shortfall = used_ + demand > budget_ ? used_ + demand - budget_ : 0;
+        const size_t saved = chunks(per_) * chunk_;
+        const size_t count = saved ? (shortfall + saved - 1) / saved : 0;
+        std::vector<Entry *> candidates;
+        for (auto it = items_.rbegin(); it != items_.rend() && candidates.size() < count; ++it) {
+            if (it->id == protect || it->pts.size()!=2 || it->pts[0].first != it->tokens.size() ||
+                    !it->pts[1].first || it->pts[0].first <= it->pts[1].first) continue;
+            candidates.push_back(&*it);
+        }
+        if (candidates.size()==count) for (Entry *victim : candidates) {
+            // Ref indexes a point by number. Re-key after renumbering to
+            // prevent a stale Ref for the end from naming the earlier cut.
+            victim->id = next_id_++;
+            give(victim->pts.front().second);
+            victim->pts.erase(victim->pts.begin());
+            victim->tokens.resize(victim->pts.front().first);
+            victim->hash = fnv64(victim->tokens.data(), std::min(victim->tokens.size(), HASH_N));
+            fprintf(stderr, "inkling: trimmed keep=%zu released=%zu deficit=%zu\n",
+                    victim->tokens.size(), saved, shortfall);
+        }
+    }
     Entry e;
     e.id = next_id_++;
     e.tokens.assign(tokens.begin(), tokens.begin() + n);
