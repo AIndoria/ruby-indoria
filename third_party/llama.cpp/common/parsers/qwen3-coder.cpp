@@ -184,9 +184,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                         auto alt = p.choice();
                         for (int a = 0; a < n_all; ++a)
                             if (!(m & (1u << a))) alt |= all_args[a] + S[m | (1u << a)];
-                        if (((unsigned) m & req) == req) alt |= p.eps();
+                        // may end here: optional, not an empty alternative (GBNF reads "a | " then a newline as one rule)
+                        const bool done = ((unsigned) m & req) == req;
                         S[m] = (unsigned) m == full ? p.eps()
-                             : p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), alt);
+                             : p.rule("tool-" + std::to_string(tool_index) + "-args-" + std::to_string(m), done ? p.optional(alt) : alt);
                     }
                     args = S[0];
                 } else if (set_max > 0 && n_req > 0 && n_req <= set_max) {
