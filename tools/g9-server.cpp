@@ -2673,6 +2673,7 @@ public:
 
 private:
     const int target_ms_ = getenv("G9_INK_MS") ? std::max(0, atoi(getenv("G9_INK_MS"))) : 0;
+    const bool quick_edit_ = getenv("G9_INK_QUICK_EDIT") && atoi(getenv("G9_INK_QUICK_EDIT")) == 1;
     const bool adaptive_ = getenv("G9_INK_ADAPT") && atoi(getenv("G9_INK_ADAPT"));
     const int share_ = getenv("G9_INK_WRITE_PCT") ? std::clamp(atoi(getenv("G9_INK_WRITE_PCT")), 10, 75) : 25;
     const bool trace_ = getenv("G9_INK_DLOG") != nullptr;
@@ -3122,7 +3123,12 @@ private:
                         share = short_wait ? 25 : young ? 70 : act.size()==1 ? 42 : 60;
                     }
                     const int burst = std::clamp<int>(cost.count()*share/(100-share),12,std::min(std::max(12,target_ms_),share <= 25 ? 115 : 210));
-                    until = clk::now()+std::chrono::milliseconds(!S_[reader].reading ? 95 : (act.empty()?0:burst));
+                    // A short edited suffix gets another slice after one batched writer step.
+                    // Leave cold/document reads, images and the post-admission grace period alone.
+                    const auto & x = S_[reader];
+                    const bool quick = quick_edit_ && x.reading && x.job && x.job->r.imgs.empty() &&
+                        x.job->out.n_reused > 0 && x.job->T.size() - x.job->out.n_reused <= 512;
+                    until = clk::now()+std::chrono::milliseconds(!x.reading ? 95 : (act.empty() || quick ? 0 : burst));
                     // A first token for the reader cannot substitute for a step
                     // of the pre-existing writers, especially during a burst of hits.
                     if (act.empty()) continue;
