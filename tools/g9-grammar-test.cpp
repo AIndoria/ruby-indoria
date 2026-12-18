@@ -140,6 +140,36 @@ int main(int argc, char ** argv) {
         b.set_tool_grammar(tx, cp);   // parallel_tool_calls false
         CHECK(walk(b, "x</think>\n\n" + call + "\n") && !walk(b, "<tool_call>"), "parallel false: one call a turn");
     }
+    {   // each argument at most once, the required ones before </function>, any order (optional before required too)
+        common_chat_templates_inputs ei = in;
+        ei.tools = common_chat_tools_parse_oaicompat(common_json::parse(R"([{"type":"function","function":{"name":"edit","description":"edit a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"count":{"type":"integer"}},"required":["path","old"]}}}])"));
+        const common_chat_params ec = common_chat_templates_apply(tx.templates(), ei);
+        auto walk = [&](Sampler & q, const std::string & t) { for (int32_t k : ids(t)) { if (!q.allowed(k)) return false; q.accept(k); } return true; };
+        const std::string open = "x</think>\n\n<tool_call>\n<function=edit>\n";
+        auto arg = [](const char * n, const char * v) { return std::string("<parameter=") + n + ">\n" + v + "\n</parameter>\n"; };
+        Sampler a(sp, tx.n_vocab());
+        a.set_tool_grammar(tx, ec);
+        CHECK(walk(a, open + arg("count", "2") + arg("old", "b") + arg("path", "a") + "</function>\n</tool_call>"), "args: optional first, then the required ones in any order");
+        Sampler b(sp, tx.n_vocab());
+        b.set_tool_grammar(tx, ec);
+        CHECK(walk(b, open + arg("path", "a")) && !walk(b, "</function>"), "args: a required argument missing: </function> refused");
+        Sampler c(sp, tx.n_vocab());
+        c.set_tool_grammar(tx, ec);
+        CHECK(walk(c, open + arg("path", "a") + arg("old", "b")) && !walk(c, "<parameter=path>"), "args: a required argument twice refused");
+        Sampler d(sp, tx.n_vocab());
+        d.set_tool_grammar(tx, ec);
+        CHECK(walk(d, open + arg("count", "1") + arg("path", "a")) && !walk(d, "<parameter=count>"), "args: an optional argument twice refused");
+        Sampler e(sp, tx.n_vocab());
+        e.set_tool_grammar(tx, ec);
+        CHECK(walk(e, open + arg("path", "a") + arg("old", "b") + "</function>\n</tool_call>"), "args: the required ones only");
+        common_chat_parser_params pp(ec);
+        pp.parser = ec.parser;
+        bool ok = false;
+        try { const auto m = common_chat_parse(common_chat_input(open + arg("count", "3") + arg("path", "a") + arg("old", "b") + "</function>\n</tool_call>"), false, pp);
+              ok = m.tool_calls.size() == 1 && common_json::parse(m.tool_calls[0].arguments) == common_json::parse(R"({"count":3,"path":"a","old":"b"})"); }
+        catch (const std::exception &) {}
+        CHECK(ok, "args: the parser reads the any-order call with every argument");
+    }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;
 }
