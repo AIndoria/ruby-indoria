@@ -5,6 +5,7 @@
 #include "json-schema-to-grammar.h"
 #include "g9-api.h"
 #include <cstdio>
+#include <algorithm>
 #include <cmath>
 using namespace g9;
 static int fails = 0;
@@ -122,6 +123,22 @@ int main(int argc, char ** argv) {
         Sampler b(sp, tx.n_vocab());
         b.set_tool_grammar(tx, rq);
         CHECK(!b.allowed(ids("Hello")[0]) && b.allowed(ids("<tool_call>")[0]), "required, thinking off: <tool_call> right away");
+    }
+    {   // parallel_tool_calls left out: the server takes the template's setting (supports_parallel_tool_calls)
+        const common_json caps = common_chat_templates_get_caps(tx.templates());
+        const bool par = caps.value("supports_parallel_tool_calls", false);
+        CHECK(par, "parallel: the template supports parallel calls (the server's default when the request leaves the field out)");
+        common_chat_templates_inputs pi = in;
+        pi.parallel_tool_calls = par;
+        const common_chat_params pc = common_chat_templates_apply(tx.templates(), pi);
+        auto walk = [&](Sampler & q, const std::string & t) { for (int32_t k : ids(t)) { if (!q.allowed(k)) return false; q.accept(k); } return true; };
+        const std::string call = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+        Sampler a(sp, tx.n_vocab());
+        a.set_tool_grammar(tx, pc);
+        CHECK(walk(a, "x</think>\n\n" + call + "\n" + call), "parallel: two calls in one turn");
+        Sampler b(sp, tx.n_vocab());
+        b.set_tool_grammar(tx, cp);   // parallel_tool_calls false
+        CHECK(walk(b, "x</think>\n\n" + call + "\n") && !walk(b, "<tool_call>"), "parallel false: one call a turn");
     }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails != 0;

@@ -3133,7 +3133,13 @@ int main(int argc, char ** argv) {
         in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(msgs.dump()));
         if (body.contains("tools") && !body["tools"].is_null()) in.tools = common_chat_tools_parse_oaicompat(common_json::parse(body["tools"].dump()));
         if (body.contains("tool_choice") && body["tool_choice"].is_string()) in.tool_choice = common_chat_tool_choice_parse_oaicompat(body["tool_choice"].get<std::string>());
-        in.parallel_tool_calls = body.value("parallel_tool_calls", false);
+        // parallel_tool_calls left out: what the template supports (the OpenAI default is true, and the Anthropic path
+        // sends true unless disable_parallel_tool_use). 2.1.3 took false, so a request without the field got a grammar
+        // that allows one call a turn. G9_PARALLEL_DEFAULT=0: false, as before
+        static const bool par_tmpl = !getenv("G9_PARALLEL_DEFAULT") || atoi(getenv("G9_PARALLEL_DEFAULT")) != 0;
+        const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
+        in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
+                                     ? body["parallel_tool_calls"].get<bool>() : par_def;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
