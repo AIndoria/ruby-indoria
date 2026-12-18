@@ -2043,6 +2043,26 @@ std::vector<StateRegion> Inkling::state_regions() {
     return r;
 }
 
+// Heads are separated by the full context stride even for short conversations.
+// Keep each head's payload and its scale plane in independent prefix regions.
+std::vector<StateRegion> Inkling::seq_regions(int n) {
+    std::vector<StateRegion> out;
+    if (kvq_ != 1 || n <= 0 || n > n_ctx()) return out;
+    const size_t H = c_.n_head_kv[0], D = c_.head_dim;
+    for (Visit & v : vis_) if (!v.swa) {
+        const size_t stride = v.kv_rows;
+        if (v.kvb != H * stride * (D + D/32*2)) return {};
+        for (auto * buf : {&v.k, &v.v}) {
+            auto * ptr = (uint8_t *)buf->p + slot_ * v.kvb;
+            for (size_t row : {D, D/32*2}) {
+                for (size_t h = 0; h < H; ++h) out.push_back({ptr + h * stride * row, n * row});
+                ptr += H * stride * row;
+            }
+        }
+    }
+    return out;
+}
+
 void Inkling::use_slot(int s) {
     if (s < 0 || s >= S_) throw std::runtime_error("inkling: slot out of range");
     if (s == slot_) return;
@@ -2119,7 +2139,7 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
         else k_mv_f32<<<dim3((N + 3) / 4, nt_), 256, 0, st_>>>(W, x, out, K, N);
         return;
     }
-    if (gm && nt_ >= 32 && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
+    if (gm && (original_span_ >= 32 || nt_ >= 32) && K >= 256 && N >= 256) {   // narrow N: too few blocks (router 128, sink 24 slower than blk8)
         if (nt_ <= 256 && K == 2304 && N == 384) {
             k_gemm_short<<<dim3(N / 16, (nt_ + 7) / 8), 64, 0, st_>>>(W, x, out, K, N, nt_);
             return;
@@ -2838,6 +2858,73 @@ void Inkling::topk_to_host(int K, int32_t * ids, float * vals) {
 int Inkling::argmax_wait(int slot) {
     G9_CK(hipEventSynchronize(ev_[slot & 3]));
     return hst_[slot & 3];
+}
+
+// Keep the wide prefill kernels. Only a small live subset of the residual pool
+// survives between visits. Graph replays and other readers can use all scratch
+// in between slices. Each visit's convolution, SWA and KV already belong to the
+// selected slot. A cancelled partial chunk requires reset and invalidation.
+bool Inkling::read_visits(Reader & x, const int * tokens, int n, int ms) {
+    const auto & c = c_;
+    const size_t E = c.n_embd, bytes = n * E * sizeof(float);
+    const int span = c.loop_end - c.loop_start;
+    if (n < 8 || n > T_ || n_past_ + n > n_ctx() || span <= 0 || bat_ || dpos_ || img_rows_)
+        throw std::runtime_error("invalid sliced prefill");
+    nt_ = n; all_ = false; asplit_ = dsl_ = false;
+    if (!x.vi) {
+        x.pos = n_past_; x.slot = slot_; x.width = n;
+        x.before.clear(); x.bank.clear(); x.last = x.pre = nullptr;
+        blocks_.clear(); pool_n_ = 0;
+        for (int i = 0; i < n; ++i) embed_row(f_, *emb_, tokens[i], hrow_.data() + i * E);
+        upload_pageable(inp_.p, hrow_.data(), bytes, st_);
+        auto h = pool_new();
+        k_rms<<<n, 256, 0, st_>>>(inp_.as<float>(), V("token_embd_norm.weight"), h, (int) E, c.eps);
+        curp_ = h;
+    } else {
+        if (x.pos != n_past_ || x.slot != slot_ || n != x.width) throw std::runtime_error("suspended reader changed");
+        pool_n_ = x.pool; curp_ = x.cur; blocks_ = x.blocks;
+        for (size_t i = 0; i < x.live.size(); ++i)
+            G9_CK(hipMemcpyAsync((void *)x.live[i], (char *)x.held.p+i*bytes, bytes, hipMemcpyDeviceToDevice, st_));
+    }
+    // Charge the eight unrestricted attention visits in proportion to live history.
+    double spent = 0;
+    for (; x.vi < c.n_eval; ++x.vi) {
+        const double cost = 1.6 + n*(.029 + (vis_[x.vi].swa ? 0. : .000010 * (n_past_+n)));
+        if (spent > 0 && spent+cost > .77*ms) break;
+        spent += cost;
+        int j = x.vi - c.loop_start;
+        if (j == 0) { x.pre = curp_; x.before = blocks_; }
+        if (j < span || j >= c.loop_count * span) { layer(x.vi, nullptr); continue; }
+        if (j % span == 0) {
+            if (blocks_.size() <= x.before.size()) throw std::runtime_error("missing reader bank");
+            x.bank.assign(blocks_.begin()+x.before.size()+1, blocks_.end());
+            x.last = curp_; curp_ = x.pre; blocks_ = x.before;
+        }
+        auto bank = x.bank; bank.push_back(x.last);
+        auto * m = msg_.as<float>();
+        attn_res(bank, V("blk."+std::to_string(vis_[x.vi].block)+".loop_msg_query.weight"),4,m);
+        const float * msgs[4] = {m, m+n*E, m+2*n*E, m+3*n*E};
+        layer(x.vi,msgs);
+    }
+    flush();
+    if (x.vi == c.n_eval) {
+        x.vi = 0; n_past_ += n;
+        return true;
+    }
+    x.cur = curp_; x.pool = pool_n_; x.blocks = blocks_;
+    x.live.clear();
+    auto add = [&](const float * p) {
+        if (p && std::find(x.live.begin(), x.live.end(), p)==x.live.end()) x.live.push_back(p);
+    };
+    add(x.cur); add(x.pre); add(x.last);
+    for (auto p : x.blocks) add(p);
+    for (auto p : x.bank) add(p);
+    for (auto p : x.before) add(p);
+    if (x.live.size() > 16) throw std::runtime_error("reader pool footprint");
+    if (!x.held.p) x.held.alloc(16 * (size_t)T_ * E * sizeof(float));
+    for (size_t i=0; i<x.live.size(); ++i)
+        G9_CK(hipMemcpyAsync((char *)x.held.p+i*bytes, x.live[i], bytes, hipMemcpyDeviceToDevice, st_));
+    return false;
 }
 
 void Inkling::run(const float * in, int nt, bool all) {

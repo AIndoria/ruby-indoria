@@ -52,23 +52,24 @@ struct KeepAlive {
     std::thread th;
     std::string ping;
     std::shared_ptr<std::atomic<bool>> dead;   // set when a write fails: the engine checks it at chunk/step boundaries
-    std::function<bool()> probe;   // is the client still connected? asked once a second, also with pings off (`every` 0)
+    std::function<bool()> probe;   // is the client still connected? asked once a second by default, also with pings off (`every` 0)
 
     KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n",
-              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr, std::function<bool()> probe_fn = nullptr)
+              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr, std::function<bool()> probe_fn = nullptr,
+              std::chrono::milliseconds poll = std::chrono::milliseconds(1000))
         : out(std::move(w)), ping(std::move(ping_text)), dead(std::move(dead_flag)), probe(std::move(probe_fn)) {
         if (every.count() <= 0 && !probe) return;
-        th = std::thread([this, every] {
+        th = std::thread([this, every, poll] {
             using clk = std::chrono::steady_clock;
             std::unique_lock<std::mutex> lk(mu);
-            auto next = clk::now() + std::chrono::seconds(1);   // the next look at the client
+            auto next = clk::now() + poll;   // the next look at the client
             while (!done && ok) {
                 auto due = every.count() > 0 ? last + every : clk::time_point::max();
                 if (probe) due = std::min(due, next);
                 if (cv.wait_until(lk, due, [this] { return done; })) break;
                 if (probe && clk::now() >= next) {
                     if (!probe()) { ok = false; if (dead) dead->store(true); break; }
-                    next = clk::now() + std::chrono::seconds(1);
+                    next = clk::now() + poll;
                 }
                 if (every.count() <= 0 || clk::now() < last + every) continue;   // no pings, or something was written meanwhile
                 ok = out(ping.data(), ping.size());

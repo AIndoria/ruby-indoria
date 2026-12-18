@@ -232,6 +232,35 @@ void ConvArchive::give(Chunks & c) {
     c.bytes = 0;
 }
 
+uint8_t * ConvArchive::pin_chunk() {
+    if (ckpt_pool_on()) {   // G9_CKPT_POOL: as CheckpointStore::alloc_host
+        const long long room = ckpt_pool_room();
+        if (room >= 0 && room < (long long) chunk_ + G9_PINNED_SPARE) {
+            static bool said = false;
+            if (!said) { said = true; fprintf(stderr, "g9 chat resume: the pool of pinned memory is nearly full: a conversation is not kept (shown once)\n"); }
+            return nullptr;
+        }
+    }
+    uint8_t * p = nullptr;
+    const hipError_t err = hipHostMalloc((void **) &p, chunk_);
+    if (err == hipErrorOutOfMemory) { (void) hipGetLastError(); return nullptr; }
+    G9_CK(err);
+    pinned_ += chunk_;
+    return p;
+}
+
+void ConvArchive::reserve_fixed() {
+    if (used_ || pinned_) throw std::logic_error("archive reserve after first use");
+    // A short allocation is usable. In particular a completely empty pool
+    // disables archiving without making a request retry the failed pin.
+    while (budget_ - pinned_ >= chunk_) {
+        auto * p = pin_chunk();
+        if (!p) break;
+        free_.push_back(p);
+    }
+    budget_ = pinned_;
+}
+
 bool ConvArchive::take(size_t bytes, Chunks & out) {
     const size_t need = (bytes + chunk_ - 1) / chunk_;
     if ((out.c.size() + need) * chunk_ > budget_) return false;
@@ -245,20 +274,7 @@ bool ConvArchive::take(size_t bytes, Chunks & out) {
     for (size_t i = 0; i < need; ++i) {
         uint8_t * p = nullptr;
         if (!free_.empty()) { p = free_.back(); free_.pop_back(); }
-        else {
-            if (ckpt_pool_on()) {   // G9_CKPT_POOL: as CheckpointStore::alloc_host
-                const long long room = ckpt_pool_room();
-                if (room >= 0 && room < (long long) chunk_ + G9_PINNED_SPARE) {
-                    static bool said = false;
-                    if (!said) { said = true; fprintf(stderr, "g9 chat resume: the pool of pinned memory is nearly full: a conversation is not kept (shown once)\n"); }
-                    return false;
-                }
-            }
-            const hipError_t err = hipHostMalloc((void **) &p, chunk_);
-            if (err == hipErrorOutOfMemory) { (void) hipGetLastError(); return false; }   // the caller gives back what it took
-            G9_CK(err);
-            pinned_ += chunk_;
-        }
+        else if (!(p = pin_chunk())) return false;
         out.c.push_back(p);
         used_ += chunk_;
     }
@@ -286,7 +302,7 @@ void ConvArchive::copy_back(const Chunks & c, size_t off, void * dst, size_t byt
 }
 
 bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts, hipStream_t s,
-                      const std::vector<StateRegion> & live) {
+                      const std::vector<StateRegion> & live, int protect, const std::function<bool()> & progress) {
     size_t n = 0;
     for (auto & p : pts) n = std::max(n, p.n);
     if (!n || n > tokens.size() || rows.empty()) return false;
@@ -294,11 +310,41 @@ bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<Sta
     for (auto & r : rows) rb += r.bytes;
     const auto chunks = [&](size_t b) { return (b + chunk_ - 1) / chunk_; };
     if ((chunks(rb) + pts.size() * chunks(per_)) * chunk_ > budget_) return false;   // never fits: keep what is there
+    // Do not evict a hit about to be loaded while saving its destination.
+    // If they cannot coexist, prefer the already requested conversation.
+    if (protect >= 0) for (auto it = items_.begin(); it != items_.end(); ++it) if (it->id == protect) {
+        size_t reserved = it->rows.c.size();
+        for (auto & p : it->pts) reserved += p.second.c.size();
+        if (reserved + chunks(rb) + pts.size() * chunks(per_) > budget_ / chunk_) return false;
+        items_.splice(items_.begin(), items_, it);
+        break;
+    }
     size_t lb = 0;
     for (auto & r : live) lb += r.bytes;
     for (auto & p : pts) if (!p.src && lb != per_) return false;                    // live regions that are not one state
+    const auto replaced = [&](const Entry & e) {
+        return e.id != protect && e.tokens.size() <= n && std::equal(e.tokens.begin(), e.tokens.end(), tokens.begin());
+    };
+    // Grow the pool incrementally before eviction or DMA. The caller may service
+    // other writers here, but must not re-enter the archive or change this slot.
+    // On disconnect or pin refusal, leave the resident entries intact.
+    if (progress) {
+        size_t keep = used_ / chunk_;
+        for (const auto & e : items_) if (replaced(e)) {
+            keep -= e.rows.c.size();
+            for (const auto & p : e.pts) keep -= p.second.c.size();
+        }
+        const size_t goal = std::min(budget_ / chunk_, keep + chunks(rb) + pts.size() * chunks(per_));
+        while (pinned_ / chunk_ < goal) {
+            if (!progress()) return false;
+            auto * p = pin_chunk();
+            if (!p) return false;
+            free_.push_back(p);
+        }
+        if (!progress()) return false;
+    }
     for (auto it = items_.begin(); it != items_.end();) {   // a conversation this one extends (or repeats)
-        if (it->tokens.size() <= n && std::equal(it->tokens.begin(), it->tokens.end(), tokens.begin())) {
+        if (replaced(*it)) {
             give(it->rows);
             for (auto & p : it->pts) give(p.second);
             it = items_.erase(it);
@@ -344,7 +390,8 @@ size_t ConvArchive::find(const std::vector<int32_t> & T, size_t max_n, Ref & ref
     return best;
 }
 
-void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s) {
+void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s,
+              const std::function<void(size_t)> & earlier, bool consume) {
     auto it = std::find_if(items_.begin(), items_.end(), [&](const Entry & e) { return e.id == ref.entry; });
     if (it == items_.end() || ref.point < 0 || ref.point >= (int) it->pts.size() || rows.size() != it->row_off.size())
         throw std::runtime_error("chat resume: archive entry gone");
@@ -353,13 +400,23 @@ void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, c
         if (rows[i].bytes > room) throw std::runtime_error("chat resume: rows past the kept ones");
         copy_back(it->rows, it->row_off[i], rows[i].dev, rows[i].bytes, rows[i].s ? rows[i].s : s);
     }
+    // Restore a sibling cut only from this same snapshot's KV lineage.
+    if (earlier) for (const auto & point : it->pts) if (point.first < it->pts[ref.point].first) {
+        size_t off = 0;
+        for (auto & r : state) { copy_back(point.second, off, r.dev, r.bytes, s); off += r.bytes; }
+        earlier(point.first);
+    }
     size_t off = 0;
     for (auto & r : state) { copy_back(it->pts[ref.point].second, off, r.dev, r.bytes, r.s ? r.s : s); off += r.bytes; }
     if (off != per_) throw std::runtime_error("chat resume: state size");
     G9_CK(hipStreamSynchronize(s));
     for (auto & r : rows) if (r.s) G9_CK(hipStreamSynchronize(r.s));
     for (auto & r : state) if (r.s) G9_CK(hipStreamSynchronize(r.s));
-    items_.splice(items_.begin(), items_, it);
+    if (consume) {
+        give(it->rows);
+        for (auto & p : it->pts) give(p.second);
+        items_.erase(it);
+    } else items_.splice(items_.begin(), items_, it);
 }
 
 } // namespace g9

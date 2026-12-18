@@ -39,9 +39,21 @@ public:
     const InklingConfig & cfg() const { return c_; }
     int n_vocab() const { return c_.n_vocab_unpadded; }   // logits past this (padding) are never returned
     int n_ctx() const { return o_.n_ctx; }
+    // When splitting a prefill, keep the original numerical dispatch.
+    // A sliced read never hands logits to the caller. The prompt's final
+    // token always uses forward() after all previous chunks have committed.
+    struct Reader {
+        DevBuf held;
+        int vi = 0, pool = 0, slot = 0, pos = 0, width = 0;
+        const float * cur = nullptr, *pre = nullptr, *last = nullptr;
+        std::vector<const float *> blocks, before, bank, live;
+    };
+    bool read_visits(Reader & x, const int * tokens, int n, int ms);
+    void original_span(int n) { original_span_ = n; }
     int n_ubatch() const { return T_; }
     int n_past() const { return n_past_; }
     void reset();                                          // empty sequence: conv state zero, KV length 0
+    std::vector<StateRegion> seq_regions(int n);          // full-attention rows in the selected slot (q8)
     std::vector<StateRegion> state_regions();              // what a rewind needs (CheckpointStore): conv states, SWA rings
     void set_n_past(int n) { n_past_ = n; }                // after a restore: full-attention rows past n are overwritten
     const float * decode(int token) { return forward(&token, 1, false); }
@@ -130,6 +142,7 @@ private:
     hipStream_t st_ = nullptr;
     int n_past_ = 0;
     int T_ = 1;     // capacity (n_ubatch)
+    int original_span_ = 0;
     int nt_ = 1;    // tokens in the current forward
     bool all_ = false;
     std::vector<Visit> vis_;

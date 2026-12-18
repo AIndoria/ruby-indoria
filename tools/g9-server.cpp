@@ -2602,8 +2602,19 @@ public:
             m_->use_slot(s);
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ckpt_host_bytes() / S_.size());
         }
+        if (chat_resume_mb && kv_q8 && edit_checkpoint)
+            archive_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
         m_->use_slot(0);
         warmup();
+        // An individual host pin can block for much longer than a writer's
+        // latency budget. Opt into a fixed pool before admitting clients.
+        if (archive_ && getenv("G9_INK_ARCHIVE_RESERVE") && atoi(getenv("G9_INK_ARCHIVE_RESERVE")) == 1) {
+            const auto begin = clk::now();
+            archive_->reserve_fixed();
+            fprintf(stderr, "inkling: fixed archive reserved=%zu requested=%zu ms=%.2f\n",
+                    archive_->pinned_bytes() >> 20, (size_t)chat_resume_mb,
+                    std::chrono::duration<double,std::milli>(clk::now() - begin).count());
+        }
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });
     }
     ~InkSlots() {
@@ -2640,7 +2651,7 @@ public:
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
-        { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
+        { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); trace("queue",-1,T.size(),q_.size()); }
         qcv_.notify_one();
         for (;;) {
             std::string t;
@@ -2661,7 +2672,22 @@ public:
     }
 
 private:
+    const int target_ms_ = getenv("G9_INK_MS") ? std::max(0, atoi(getenv("G9_INK_MS"))) : 0;
+    const bool adaptive_ = getenv("G9_INK_ADAPT") && atoi(getenv("G9_INK_ADAPT"));
+    const int share_ = getenv("G9_INK_WRITE_PCT") ? std::clamp(atoi(getenv("G9_INK_WRITE_PCT")), 10, 75) : 25;
+    const bool trace_ = getenv("G9_INK_DLOG") != nullptr;
+    void trace(const char *kind, int s, int a=0, int b=0, double elapsed=0) {
+        if (trace_) fprintf(stderr,"INK %lld %s %d %d %d %.4f\n",
+           (long long)std::chrono::duration_cast<std::chrono::microseconds>(clk::now().time_since_epoch()).count(),kind,s,a,b,elapsed);
+    }
     struct Slot {
+        Inkling::Reader cursor;
+        std::deque<std::pair<int,bool>> cuts;
+        clk::time_point began;
+        bool reading = false;
+        int pending = 0, logical = 0;
+        std::vector<ImgKey> requested;
+
         std::vector<int32_t> cur;          // the tokens the slot's state holds
         std::vector<ImgKey> cur_imgs;      // the image spans it holds (InkEngine's cur_imgs_)
         std::unique_ptr<CheckpointStore> ck;
@@ -2678,6 +2704,88 @@ private:
     void publish(Job & j, const std::string & t, bool fin) {
         { std::lock_guard<std::mutex> lk(j.mu); if (fin) j.fin = true; else { j.text = t; j.fresh = true; } }
         j.cv.notify_one();
+    }
+
+    // Only the scheduler thread accesses this archive. Share one cap across all slots.
+    std::unique_ptr<ConvArchive> archive_;
+    void swap_chat(Slot & S, int s, size_t & L) {
+        Inkling & m = *m_;
+        const auto & T = S.job->T;
+        const auto st = m.stream();
+        if (m.n_past() != (int)S.cur.size()) return;
+        const bool text = S.job->r.imgs.empty();
+        ConvArchive::Ref incoming;
+        if (text) archive_->find(T, T.size()-1, incoming);
+        // Keep the two deepest usable cuts together with their own KV.
+        // Image checkpoints are excluded by each_prefix_of even after an image was discarded.
+        if (S.cur_imgs.empty() && L < S.cur.size()) {
+            std::vector<ConvArchive::Point> pts;
+            S.ck->each_prefix_of(S.cur, L + (size_t)std::max(1, chat_resume_min) - 1, S.cur.size(),
+                [&](size_t k, const void * p, bool host) { pts.push_back({k, p, host}); });
+            if (!pts.empty()) {
+                std::sort(pts.begin(), pts.end(), [](auto a, auto b) { return a.n > b.n; });
+                if (pts.size() > 2) pts.resize(2);
+                const auto t = clk::now();
+                auto last = t, mark = t;
+                auto pins = archive_->pinned_bytes();
+                auto progress = [&]() {
+                    const auto now = clk::now();
+                    const auto held = archive_->pinned_bytes();
+                    if (held > pins) trace("pin",s,held>>20,0,std::chrono::duration<double,std::milli>(now-mark).count());
+                    pins = held;
+                    if (S.job->gone()) return false;
+                    if (now-last >= std::chrono::milliseconds(75)) {
+                        // No open transfer or partially committed token. Never admit
+                        // work here. The displaced slot's read has not begun.
+                        std::vector<int> writers;
+                        for (int w=0; w<(int)S_.size(); ++w) {
+                            auto & other = S_[w];
+                            if (w!=s && other.job && !other.done && !other.reading) writers.push_back(w);
+                        }
+                        if (!writers.empty()) {
+                            trace("yield",s,writers.size(),held>>20);
+                            drive(writers);
+                            m.use_slot(s);
+                        }
+                        last = clk::now();
+                    }
+                    mark = clk::now();
+                    return !S.job->gone();
+                };
+                std::function<bool()> poll;
+                if (target_ms_) poll = progress;
+                bool saved = archive_->put(S.cur, m.seq_regions((int)pts.front().n), pts, st, {}, incoming.entry, poll);
+                if (saved && target_ms_) {
+                    trace("saved",s,pts.front().n,0,std::chrono::duration<double,std::milli>(clk::now()-mark).count());
+                    if (incoming.entry >= 0) progress();
+                }
+                fprintf(stderr,"inkling: archive saved=%d n=%zu cuts=%zu entries=%zu used=%zu ms=%.2f\n",
+                        saved,pts.front().n,pts.size(),archive_->entries(),archive_->bytes_used(),
+                        std::chrono::duration<double,std::milli>(clk::now()-t).count());
+            }
+        }
+        // An image arrival may displace a text chat. Neither its placeholders
+        // nor the previous image state ever enter the text-only archive.
+        if (!text || S.job->gone()) return;
+        ConvArchive::Ref ref;
+        const auto n = archive_->find(T, T.size()-1, ref);
+        if (!n) return;
+        const size_t have = (L == S.cur.size() && L < T.size()) ? L
+            : S.ck->longest({T.begin(),T.begin()+std::min(L,T.size()-1)});
+        if (n <= have) return;
+        auto rows = m.seq_regions((int)n);
+        if (rows.empty()) return;
+        const auto t = clk::now();
+        S.ck->clear();
+        archive_->load(ref, rows, m.state_regions(), st, [&](size_t cut) {
+            S.ck->save({T.begin(), T.begin()+cut}, st, {}, true);
+        }, true);
+        m.set_n_past((int)n);
+        S.cur_imgs.clear();
+        S.cur.assign(T.begin(),T.begin()+n);
+        S.ck->save(S.cur, st);
+        L = n;
+        fprintf(stderr,"inkling: archive loaded=%zu ms=%.2f\n",n,std::chrono::duration<double,std::milli>(clk::now()-t).count());
     }
 
     // the token for slot S from row b of the last forward / decode_batch (ki / kv: that row's top tkK, when tkK > 0)
@@ -2724,7 +2832,11 @@ private:
     void finish(int s) {
         Slot & S = S_[s];
         Job & j = *S.job;
-        j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        j.out.t_gen = S.reading ? 0 : std::chrono::duration<double>(clk::now() - S.t1).count();
+        trace("finish",s,j.out.n_prompt,j.out.n_gen);
+        S.reading = false;
+        S.requested.clear();
+        S.cuts.clear();
         publish(j, "", true);
         S.job.reset();
         S.smp.reset();
@@ -2752,7 +2864,7 @@ private:
         }
         Inkling & m = *m_;
         m.use_slot(s);
-        const auto t0 = clk::now();
+        S.began = clk::now();
         // prefix reuse and checkpoints as InkEngine: a span is reused whole (position, rows, image SHA-256) or recomputed
         auto uncut = [&](size_t n) {
             for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
@@ -2764,6 +2876,12 @@ private:
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min(L, img_agree(S.cur_imgs, req, L));
         if (!r.imgs.empty()) L = uncut(L);
+        if (archive_) {
+            auto then=clk::now();
+            swap_chat(S,s,L);
+            trace("archive",s,archive_->bytes_used() >> 20,archive_->pinned_bytes() >> 20,
+                  std::chrono::duration<double,std::milli>(clk::now()-then).count());
+        }
         if (L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size()) {
             const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, N - 1));
             size_t rr = S.ck->restore_longest(pre, m.stream(), [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
@@ -2782,42 +2900,77 @@ private:
             out.img_rows += im.nx;
             out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
         }
-        std::vector<const float *> rows;   // forward_rows: a chunk's image rows (null: a text token)
-        auto feed = [&](int a, int e) {
-            while (a < e) {
-                const int n = std::min(m.n_ubatch(), e - a);
-                bool img = false;
-                if (!r.imgs.empty()) {
-                    rows.assign(n, nullptr);
-                    for (auto & im : r.imgs)
-                        for (int t = std::max(a, im.at); t < std::min(a + n, im.at + im.nx); ++t) {
-                            rows[t - a] = im.embd->data() + (size_t) (t - im.at) * mc_.ink.n_embd;
-                            img = true;
-                        }
-                }
-                if (img) m.forward_rows(&T[a], rows.data(), n);
-                else m.forward(&T[a], n, false);
-                S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
-                a += n;
-                if (a < N && ink_gone() && j.gone()) throw ReadGone();   // the other slots wait while this one reads
-            }
-        };
-        auto ck_save = [&](const std::vector<int32_t> & p) { S.ck->save(p, m.stream(), img_ident(req, p.size())); };
-        int z = 0;   // a checkpoint where the last image span ends (InkEngine's)
+        g_pf.begin(s, N - (int)L, (int)L);
+        S.requested = std::move(req);
+        int z = 0;
         for (auto & im : r.imgs) z = std::max(z, im.at + im.nx);
+        S.reading = true;
+        S.cursor.vi = 0; S.pending = 0;
         if (edit_checkpoint) {
-            // For images keep the existing fixed cut at the last image end. An extra text cut
-            // could evict that snapshot on a slot with room for only two checkpoints.
-            S.ck->prefill(T, (int) L, m.stream(), feed, [] {},
-                          [&](size_t n) { return img_ident(req, n); }, z, z == 0);
-        } else if ((int) L < N - 1) {
-            int a = (int) L;
-            if (a < z && z < N - 1) { feed(a, z); ck_save(std::vector<int32_t>(T.begin(), T.begin() + z)); a = z; }
-            feed(a, N - 1);
-            ck_save(std::vector<int32_t>(T.begin(), T.end() - 1));
+            S.ck->plan_prefill(T, L, z, z == 0, [&](int, int end, bool tail) { S.cuts.emplace_back(end, tail); });
+        } else if ((int)L < N - 1) {
+            if ((int)L < z && z < N - 1) S.cuts.emplace_back(z, false);
+            S.cuts.emplace_back(N - 1, false);
         }
-        S.cur_imgs = req;
-        feed(std::max((int) L, N - 1), N);
+        trace("begin",s,N,L);
+    }
+
+    // Use one stream and one scratch pool. No reader retains a device
+    // pointer outside its own slot state when the engine changes lanes.
+    void advance(int s) {
+        Slot & S = S_[s];
+        Job & j = *S.job;
+        const auto & T = j.T;
+        const auto & r = j.r;
+        GenOut & out = j.out;
+        Inkling & m = *m_;
+        m.use_slot(s);
+        int a = (int) S.cur.size();
+        const int end = S.cuts.empty() ? (int)T.size() : S.cuts.front().first;
+        if (S.pending == 0) S.logical = S.pending = std::min(m.n_ubatch(),end-a);
+        int n = S.pending;
+        if (target_ms_ && n >= 16) {
+            const double row_ms = r.imgs.empty() ? .029+.000010*(a+n) : 1.48+.000082*a;
+            const int limit = std::max(8, int((r.imgs.empty()?.77*target_ms_:target_ms_-105)/row_ms)/8*8);
+            if (n > limit) n = std::min(limit, (n - 8) / 8 * 8);
+        }
+        std::vector<const float *> rows;
+        bool img = false;
+        if (!r.imgs.empty()) {
+            rows.assign(n, nullptr);
+            for (const auto & im : r.imgs)
+                for (int t = std::max(a, im.at); t < std::min(a+n, im.at+im.nx); ++t) {
+                    rows[t-a] = im.embd->data() + (size_t)(t-im.at) * mc_.ink.n_embd;
+                    img = true;
+                }
+        }
+        const auto t = clk::now();
+        m.original_span(S.logical);
+        if (target_ms_ && n >= 32 && r.imgs.empty()) {
+            if (!m.read_visits(S.cursor, T.data()+a, n, target_ms_)) {
+                m.original_span(0);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                trace("visit",s,a,S.cursor.vi,std::chrono::duration<double,std::milli>(clk::now()-t).count());
+                return;
+            }
+        }
+        else if (img) m.forward_rows(T.data()+a, rows.data(), n);
+        else m.forward(T.data()+a, n, false);
+        m.original_span(0);
+        S.pending -= n;
+        S.cur.insert(S.cur.end(), T.begin()+a, T.begin()+a+n);
+        g_pf.mark(s, a+n);
+        if (!target_ms_ && a+n < (int)T.size() && ink_gone() && j.gone()) throw ReadGone();
+        if (!S.cuts.empty() && a+n==end) {
+            S.ck->save(S.cur, m.stream(), img_ident(S.requested,end), S.cuts.front().second);
+            S.cuts.pop_front();
+        }
+        if (target_ms_) G9_CK(hipStreamSynchronize(m.stream()));
+        trace("read",s,a,n,std::chrono::duration<double,std::milli>(clk::now()-t).count());
+        if (S.cur.size()!=T.size()) return;
+        g_pf.end(s);
+        S.cur_imgs = std::move(S.requested);
+        S.reading = false;
         S.smp = std::make_unique<Sampler>(r.sp, m.n_vocab());
         if (r.grammar) S.smp->set_tool_grammar(*tx, *r.grammar);
         static const bool topk_env = !getenv("G9_INK_TOPK") || atoi(getenv("G9_INK_TOPK")) != 0;
@@ -2826,10 +2979,11 @@ private:
         int32_t ki[64]; float kv[64];
         if (S.tkK > 0) m.topk_to_host(S.tkK, ki, kv);
         S.t1 = clk::now();
-        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        out.t_prompt = std::chrono::duration<double>(S.t1 - S.began).count();
         // row 0 of the last forward: logits_to_host(out, 0) reads it (the forward's one row)
         if (S.tkK > 0) S.y = S.smp->sample_topk(ki, kv, S.tkK), S.y = fix_first(S, S.y, lg);
         else S.y = pick(S, 0, nullptr, nullptr, lg);
+        trace("first",s,out.n_prompt,out.n_reused);
         emit(S, S.y, lg);
     }
     // the first token's rules after a top-K draw (as pick)
@@ -2871,35 +3025,58 @@ private:
         }
     }
 
+    void abandon(int s) {
+        g_pf.end(s);
+        Slot & S = S_[s];
+        S.done = true;
+        S.job->out.t_prompt = std::chrono::duration<double>(clk::now()-S.began).count();
+        S.job->out.finish = "cancelled";
+        S.cur.clear(); S.cur_imgs.clear(); S.ck->clear();
+        m_->original_span(0); m_->use_slot(s); m_->reset();
+        finish(s);
+    }
+
     void loop() {
+        size_t next = 0;
+        auto until = clk::now();
         for (;;) {
             std::vector<int> started;
-            std::vector<size_t> reuse;   // a started slot's prefix shared with its prompt (for the gauges)
             {
                 std::unique_lock<std::mutex> lk(qm_);
                 auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
                 qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy(); });
                 if (stop_) return;
                 while (!q_.empty()) {
+                    if (target_ms_ && q_.front()->gone()) {
+                        auto j=q_.front();q_.pop_front();
+                        j->out.finish="cancelled"; publish(*j,"",true); continue;
+                    }
                     int best = -1; size_t bl = 0;
                     for (int s = 0; s < (int) S_.size(); ++s) {
                         if (S_[s].job) continue;
                         size_t L = 0;
                         const auto & c = S_[s].cur; const auto & T = q_.front()->T;
                         while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
+                        // A common template of a few tokens cannot displace a free slot.
+                        if (archive_ && q_.front()->r.imgs.empty() && (L < c.size() || L == T.size()))
+                            L = S_[s].ck->longest({T.begin(), T.begin()+std::min(L,T.size()-1)});
                         if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
-                    started.push_back(best); reuse.push_back(bl);
+                    started.push_back(best);
+                    // One potentially blocking archive exchange before returning to the writers.
+                    if (target_ms_ && archive_) break;
                 }
             }
-            for (size_t i = 0; i < started.size(); ++i) {
-                const int s = started[i];
-                g_pf.begin(s, (int) (S_[s].job->T.size() - reuse[i]), (int) reuse[i]);
-                try { start(s); }
-                catch (const ReadGone &) {   // G9_INK_GONE: the client left while its prompt was read
+            for (int s : started) {
+                try {
+                    start(s);
+                    if (!target_ms_) while (S_[s].reading) advance(s);
+                } catch (const ReadGone &) {   // G9_INK_GONE: the client left while its prompt was read
+                    g_pf.end(s);
                     Slot & S = S_[s];
+                    S.reading = false;
                     Job & j = *S.job;
                     j.cancel = true; j.out.finish = "cancelled"; S.done = true; S.t1 = clk::now();
                     m_->use_slot(s);
@@ -2909,24 +3086,59 @@ private:
                         fprintf(stderr, "g9-server: slot %d: the client left while its prompt was read: the %zu tokens read so far are kept\n", s, S.cur.size());
                     } else { S.cur.clear(); S.cur_imgs.clear(); m_->reset(); }
                 }
-                catch (const std::exception & e) {
-                    S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
-                    m_->use_slot(s); m_->reset();
-                }
-                g_pf.end(s);
+                catch (const std::exception & ex) { S_[s].job->err=ex.what(); abandon(s); }
             }
             std::vector<int> act;
-            for (int s = 0; s < (int) S_.size(); ++s) {
-                if (S_[s].job && S_[s].done) finish(s);
-                else if (S_[s].job) act.push_back(s);
+            for (int s = 0; s < (int)S_.size(); ++s) {
+                Slot & x = S_[s];
+                if (!x.job) continue;
+                if (x.done) finish(s);
+                else if (!x.reading) act.push_back(s);
+                else if (ink_gone() && x.job->gone()) { trace("cancel",s,x.cur.size()); abandon(s); }
             }
-            if (act.empty()) continue;
-            try { step(act); }
-            catch (const std::exception & e) {
-                for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); m_->use_slot(s); m_->reset(); }
+            const bool serve_writer = archive_ && !started.empty() && !act.empty();
+            if (target_ms_ && !serve_writer && (act.empty() || clk::now() >= until)) {
+                int reader=-1;
+                for (size_t u=0;u<S_.size();++u) {
+                    int s=(next+u)%S_.size();
+                    if (S_[s].reading) { reader=s; break; }
+                }
+                if (reader >= 0) {
+                    next=(reader+1)%S_.size();
+                    const auto now=clk::now();
+                    try { advance(reader); }
+                    catch (const std::exception & ex) { S_[reader].job->err=ex.what(); abandon(reader); }
+                    // Give all active writers a bounded burst. Do not make a
+                    // waiting reader pay for time when no writer was active.
+                    const auto cost=std::chrono::duration_cast<std::chrono::milliseconds>(clk::now()-now);
+                    int share = share_;
+                    if (adaptive_ && !act.empty()) {
+                        bool young=false, short_wait=false;
+                        for (int w:act) young |= S_[w].job->out.n_gen < 80;
+                        for (auto & x:S_) if (x.reading && x.job)
+                            short_wait |= x.job->T.size()-x.cur.size() <= 256;
+                        // Expedite short reads and a new writer's initial burst.
+                        // Return time to the document after the initial response.
+                        share = short_wait ? 25 : young ? 70 : act.size()==1 ? 42 : 60;
+                    }
+                    const int burst = std::clamp<int>(cost.count()*share/(100-share),12,std::min(std::max(12,target_ms_),share <= 25 ? 115 : 210));
+                    until = clk::now()+std::chrono::milliseconds(!S_[reader].reading ? 95 : (act.empty()?0:burst));
+                    // A first token for the reader cannot substitute for a step
+                    // of the pre-existing writers, especially during a burst of hits.
+                    if (act.empty()) continue;
+                }
             }
-            for (int s : act) if (S_[s].job && S_[s].done) finish(s);
+            if (!act.empty()) drive(act);
         }
+    }
+
+    void drive(const std::vector<int> & act) {
+        if (trace_) for (int s : act) trace("step",s,S_[s].cur.size(),act.size());
+        try { step(act); }
+        catch (const std::exception & e) {
+            for (int s : act) { S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear(); m_->use_slot(s); m_->reset(); }
+        }
+        for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
 
     GGUFFile f_;
@@ -3178,9 +3390,15 @@ int main(int argc, char ** argv) {
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
-            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8),
-                            n_ctx, ctx_given, n_slots, argv[1]);
+            const int ub = getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch;
+            auto fit = fit_ink(ff, mc.ink, ub, n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8);
+            // Each slot may retain its live residual rows between layer visits.
+            if (n_slots > 1 && getenv("G9_INK_MS") && atoi(getenv("G9_INK_MS")) > 0) {
+                const size_t extra = 16ull * std::max(1,ub) * mc.ink.n_embd * sizeof(float);
+                fit.per_slot += extra;
+                fprintf(stderr,"inkling: reader reserve %zu bytes per slot, %zu total\n",extra, extra*n_slots);
+            }
+            n_ctx = fit_ctx(fit, n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
         if (mc.arch == Arch::QWEN35) {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model)
@@ -3239,6 +3457,8 @@ int main(int argc, char ** argv) {
     GenEngine & eng = *engp;
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
+    static const auto disconnect_poll = std::chrono::milliseconds(arch==Arch::INKLING && eng.n_slots()>1 &&
+        getenv("G9_INK_MS") && atoi(getenv("G9_INK_MS"))>0 ? 50 : 1000);
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
@@ -3742,7 +3962,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, created, alias, usage, timings, want_lp, lp_json](size_t, httplib::DataSink & sink) {
             // G9_SSE_PING: seconds of silence before a keep-alive comment (default 15, 0 off)
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
-            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone, [&sink]() { return sink.is_writable(); });
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), ":\n\n", p.g.gone, [&sink]() { return sink.is_writable(); }, disconnect_poll);
             auto send = [&](const json & j) { return ka.write("data: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             auto chunk = [&](const json & delta, const json & fin) {
                 return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
@@ -4014,7 +4234,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, model, usage, stop_seq](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
-                         "event: ping\ndata: {\"type\": \"ping\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
+                         "event: ping\ndata: {\"type\": \"ping\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); }, disconnect_poll);
             auto send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             send("message_start", json{{"type", "message_start"},
                                        {"message", {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", json::array()},

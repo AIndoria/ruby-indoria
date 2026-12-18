@@ -39,16 +39,22 @@ public:
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
                  const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true) {
+        plan_prefill(tokens, from, sys_cut, tail_cut, [&](int a, int b, bool before_tail) {
+            feed(a, b);
+            prepare();
+            save({tokens.begin(), tokens.begin() + b}, s, identity ? identity(b) : std::string{}, before_tail);
+        });
+    }
+
+    // A reader may pause between calls to forward(). Invalidate descendants before
+    // the first overwrite, then materialize each checkpoint only at its actual cut.
+    template<class Record>
+    void plan_prefill(const std::vector<int32_t> & tokens, int from, int sys_cut, bool tail_cut, Record record) {
         discard_from((size_t) from + 1);
         const int end = (int) tokens.size() - 1;
         if (from >= end) return;
-        auto snapshot = [&](int n, bool before_tail) {
-            prepare();
-            save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail);
-        };
         if (sys_cut > from && sys_cut < end && !(tokens[sys_cut - 1] < 0 && tokens[sys_cut] < 0)) {
-            feed(from, sys_cut);
-            snapshot(sys_cut, false);
+            record(from, sys_cut, false);
             from = sys_cut;
         }
         // leave 128 .. 255 tokens for a changing suffix on long prompts, the cut aligned so that small edits on successive
@@ -56,12 +62,10 @@ public:
         int cut = !tail_cut ? 0 : end < 256 ? end / 2 : (end / 128 - 1) * 128;
         while (cut > from && tokens[cut - 1] < 0 && tokens[cut] < 0) --cut;   // an image is one span of negative ids: not cut
         if (cut > from) {
-            feed(from, cut);
-            snapshot(cut, true);
+            record(from, cut, true);
             from = cut;
         }
-        feed(from, end);
-        snapshot(end, false);
+        record(from, end, false);
     }
     // restore the longest checkpoint with an empty ident whose prefix is a prefix of `tokens` (strictly shorter or
     // equal); returns its length, 0 if none (state untouched then)
@@ -116,13 +120,17 @@ public:
     // keep tokens[0, n) with the rows [0, n) of `rows` (n = the longest point) and the points' states; an entry this one
     // extends is dropped. False when it does not fit the budget (nothing kept then).
     bool put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts, hipStream_t s,
-             const std::vector<StateRegion> & live = {});
+             const std::vector<StateRegion> & live = {}, int protect = -1, const std::function<bool()> & progress = {});
     // the longest point n <= max_n whose tokens are a prefix of T (0: none); `ref` names it for load
     struct Ref { int entry = -1; int point = -1; };
     size_t find(const std::vector<int32_t> & T, size_t max_n, Ref & ref) const;
     // the point's state into `state` and rows [0, n) into `rows` (seq regions for n, the same order as put's)
-    void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s);
+    void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s,
+              const std::function<void(size_t)> & earlier = {}, bool consume = false);
     size_t bytes_used() const { return used_; }
+    size_t pinned_bytes() const { return pinned_; }
+    // Only before first use. Pin up to the configured budget and prohibit later growth.
+    void reserve_fixed();
     size_t entries() const { return items_.size(); }
 
 private:
@@ -135,6 +143,7 @@ private:
         Chunks rows;
         std::vector<std::pair<size_t, Chunks>> pts;
     };
+    uint8_t * pin_chunk();
     bool take(size_t bytes, Chunks & out);   // chunks for `bytes`, evicting least recently used entries
     void give(Chunks & c);
     void copy(Chunks & c, size_t off, const void * src, size_t bytes, hipMemcpyKind k, hipStream_t s);   // into the chunks
