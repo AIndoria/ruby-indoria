@@ -148,7 +148,8 @@ public:
     // prefill's chunks (its arithmetic) stay as they are. yield_fn(false): before a chunk (not the first); any call is
     // allowed, another slot's prefill too. yield_fn(true): between two layers of a chunk, only when yield_want() is true
     // (one card, no image rows): decode / decode_batch / forward_n + commit / mtp of at most NMAX pairs on other slots,
-    // no prefill. It must leave this prefill's slot current. Not called with a tensor split. On a layer split with
+    // no prefill. It must leave this prefill's slot current. Not called with a tensor split; a row split calls only
+    // yield_fn(false) (both cards wait at the chunk boundary meanwhile). On a layer split with
     // hop_yield set, yield_fn(true) comes once a chunk instead: at the cards' hand-off, on the home card, after the hop.
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
@@ -184,6 +185,8 @@ private:
     struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
+    TsGroup * ts_home_ = nullptr;          // rank 1: rank 0's group (its worker thread runs rank 1's calls; pf_yield)
+    bool pf_hand_ = false;                 // row split: the running fanned prefill meets rank 0's yield_fn between chunks (pf_yield)
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too

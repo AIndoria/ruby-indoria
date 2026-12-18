@@ -2284,9 +2284,11 @@ template <class F> auto Qwen35::ts_run(F f) {
     G9_CK(hipSetDevice(ts_dev_));   // the caller may be a new thread
     struct Join {
         TsGroup & g;
+        const uint64_t prev = g.job;   // a call fanned out inside another one's pf_yield: that one's ticket, back after
         int uncaught = std::uncaught_exceptions();
         ~Join() {
-            std::exception_ptr e = g.worker->wait();
+            std::exception_ptr e = g.worker->wait(g.job);
+            g.job = prev;
             g.inside = false;
             if (e && std::uncaught_exceptions() == uncaught) {   // only rank 1 failed: the ranks differ now
                 try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: tensor split: card 2: %s\n", x.what()); }
@@ -2297,7 +2299,7 @@ template <class F> auto Qwen35::ts_run(F f) {
     } join{g};
     g.inside = true;
     Qwen35 * p = g.peer.get();
-    g.worker->post([f, p] { f(*p); });
+    g.job = g.worker->post([f, p] { f(*p); });
     return f(*this);
 }
 
@@ -2681,6 +2683,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         G9_CK(hipSetDevice(ts_dev_));
         static const bool bal = rs_ && (getenv("G9_RS_BAL") && atoi(getenv("G9_RS_BAL")) != 0);   // tsplit.inc: TsWorker
         ts_->worker = std::make_unique<TsWorker>(p.ts_dev_, bal);
+        p.ts_home_ = ts_.get();
     }
     reset();   // tensor split: after the peer and its worker exist (reset fans out to both halves)
 }
@@ -3517,7 +3520,28 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 // queued work (the far one this chunk's first layers, the home one the last chunk's last layers), so the caller's sync
 // drains them together; between chunks only the home card would be busy. The PLE conv input stays on its own card (it is
 // not one of the swapped buffers), and so does its stand-in.
+// Row split (rs_, both ranks): between chunks only, when the fanned prefill() set pf_hand_ (rank 0 has a yield_fn). Rank 1
+// waits at the boundary (TsWorker::serve) and runs the calls rank 0's yield_fn fans out; rank 0 runs it once rank 1 is
+// there, as a top-level caller (inside off). Between chunks nothing of the chunk is live on either card: the next chunk
+// starts from the residual it embeds, the committed KV / GDN / conv state of the slot (use_slot swaps it on both ranks),
+// n_past and the MTP hpend_ (both a slot's); pla_need_ is 0. Both ranks run the same calls in the same order, so their
+// exchanges (TsComm seq, the grid barriers' rounds) stay paired. Within a chunk (in_chunk) it does not yield: both ranks'
+// live rows would have to be set aside at a per-layer meeting of the two host threads.
 void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
+    if (rs_ && comm_) {
+        if (in_chunk || !pf_hand_) return;
+        if (ts_rank_) {
+            if (!ts_home_->worker->serve()) throw std::runtime_error("row split: the prompt's read stopped on card 1");
+            return;
+        }
+        TsGroup & g = *ts_;
+        if (!g.worker->arrive(g.job)) return;   // rank 1's read ended (it threw): no yield, as before
+        struct Back { TsGroup & g; bool ok = false; ~Back() { g.inside = true; g.worker->release(!ok); } } back{g};
+        g.inside = false;
+        if (yield_fn) yield_fn(false);
+        back.ok = true;
+        return;
+    }
     if (!yield_fn || ts_ || comm_) return;
     if (!in_chunk) { yield_fn(false); return; }
     if (split_ && (!at_hop || !hop_yield || far_ || dfl_)) return;
@@ -3539,7 +3563,13 @@ void Qwen35::pf_yield(bool in_chunk, bool at_hop) {
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
-    if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.prefill(toks, n, mtp_pairs, all_logits); });
+    if (ts_fan()) {   // row split: both ranks meet between chunks for rank 0's yield_fn (pf_yield)
+        const bool hand = rs_ && yield_fn != nullptr;
+        return ts_run([=](Qwen35 & r) {
+            struct Hand { bool & v; const bool old; Hand(bool & v_, bool h) : v(v_), old(v_) { v = h; } ~Hand() { v = old; } } hs(r.pf_hand_, hand);
+            return r.prefill(toks, n, mtp_pairs, all_logits);
+        });
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd, V = c.n_vocab;
     if (c.qwen4) return q4_prefill(toks, n, mtp_pairs, all_logits);
