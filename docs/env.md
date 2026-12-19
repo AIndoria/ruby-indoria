@@ -81,6 +81,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_Q4_FIT_CHUNK` | `1` | Qwen4 single-card, one slot with VRAM KV and no drafter reserves 1024 MiB beyond estimated prompt buffers. Set to `0` to restore 1536 MiB. | Automatic chunk sizing near the VRAM limit. | default |
 | `G9_PCHUNK` | `1024` (halved until it fits) | Prefill chunk in tokens. Set exactly, there is no automatic shrink. `0` or ≤ 5 turns off GEMM prefill. | Memory-tight setups, or chunk-size experiments. | opt-in |
 | `G9_PF_MIN` | `26` | Prompts (or prompt pieces) shorter than this many tokens prefill with forward_n chunks (~16 ms a token) instead of the GEMM path, which converts every weight to int8 first and has a ~0.42 s floor. The two cross at 24-26 tokens on UD and Q4_K_M. `0`: always GEMM. | Tune the short-prompt cutover. | default |
 | `G9_GEMM_I8` | on | `0` turns off the int8 (dot4) GEMM and uses fp16 dequant + rocBLAS. | A/B, or a type the int8 path gets wrong. | debug |

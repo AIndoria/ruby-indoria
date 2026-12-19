@@ -135,6 +135,7 @@ int main(int argc, char ** argv) {
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
+        vram_limit_from_env();
         Inkling m(f, mc.ink, io);
         if (check_pf_) {
             const int V = m.n_vocab();
