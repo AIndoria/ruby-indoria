@@ -215,6 +215,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
 
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
+    std::unique_ptr<Sampler> resume_sampler;
     std::vector<int32_t> T;
     std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
@@ -648,8 +649,9 @@ private:
         for (int32_t t : w) o.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         o.n_gen += (int) w.size();
         j.gen0 = o.n_gen;
+        for (int32_t t : w) S.smp->accept(t);
+        j.resume_sampler = std::move(S.smp);
         S.job.reset();
-        S.smp.reset();
         S.used = ++tick_;
         std::lock_guard<std::mutex> lk(qm_);
         j.T.insert(j.T.end(), j.ids.begin(), j.ids.end());
@@ -734,8 +736,8 @@ private:
         S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, n_ctx_ - N - 8);
         if (j.gen0) out.n_prompt = j.n_prompt0;
         else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
-            // three quarters for the thinking, at least 512 tokens for the answer; a cap under 1024 is left as it is
-            j.think_budget = S.max_new >= 1024 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
+            // Reserve half of short replies for closing and answering. Leave tiny caps alone.
+            j.think_budget = S.max_new >= 128 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
             if (j.r.think_max > 0) j.think_budget = j.think_budget ? std::min(j.think_budget, j.r.think_max) : j.r.think_max;
             j.in_think = j.r.think_open; j.n_think = 0; j.ids.clear();
         }
@@ -883,9 +885,11 @@ private:
         m.use_slot(s);
         // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
         S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
-        S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
-        if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
-        if (j.r.grammar && j.gen0) S.smp->accept(j.r.think_end);   // the thinking is over: the grammar holds from here
+        if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
+        else {
+            S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
+            if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
+        }
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();

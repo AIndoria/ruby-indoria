@@ -190,6 +190,8 @@ int main() {
         CHECK(o["reasoning_effort"] == "xhigh", "anth.top-level reasoning_effort");
         o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}})"));
         CHECK(!o.contains("reasoning_effort") && o["enable_thinking"] == true, "anth.thinking adaptive without effort");
+        o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":4096,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":1024}})"));
+        CHECK(o.at("reasoning_budget_tokens") == 1024, "anth.thinking explicit budget");
     }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"output_config":"high"})")); }), "anth.output_config not an object refused");
     {
