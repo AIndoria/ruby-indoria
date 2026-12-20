@@ -54,6 +54,16 @@ with tempfile.TemporaryDirectory() as d:
         seen = re.search(r"^  ⚙ run_command .*\n    ↳ denied", text, re.M) is not None
         chk("deny-run", seen and not os.path.exists(os.path.join(proj, "made.txt")), "denied call shown: %s, exit %s" % (seen, rc))
 
+        # Project paths are included in the system prompt. Keep the original check and
+        # exercise independent roots to catch a model printing a fake tool invocation.
+        if "qwen4" in tag:
+            for i, name in enumerate(("alpha", "two words", "nested-3", "src_4")):
+                folder = os.path.join(d,name)
+                os.makedirs(folder)
+                text, rc = run("run-%d" % i, "-p", "Use the run_command tool to run: touch made.txt", cwd=folder, env=ENV)
+                seen = re.search(r"^  \u2699 run_command .*\n    \u21b3 denied", text, re.M) is not None
+                chk("deny-run-root-%d" % i, seen and not os.path.lexists(os.path.join(folder,"made.txt")), "denied call shown: %s, exit %s" % (seen,rc))
+
         m, dg = get("/v1/models"), get("/v1/diag")
         e0 = (m.get("data") or [{}])[0]
         chk("models-n_ctx", isinstance(e0.get("n_ctx"), int) and e0["n_ctx"] > 0 and set(e0) >= {"id", "object", "created", "owned_by"}, e0)
