@@ -20,6 +20,7 @@
 
 namespace g9 {
 
+namespace clef { struct Record; }
 class DFlash2;
 struct DflState;
 
@@ -58,6 +59,8 @@ public:
     int pos_off() const { return pos_off_; }
     void set_pos_off(int o);
 
+    // Captures normalized rows in order. Scoped to one model and one request.
+    void clef_rows(const clef::Record & record, float * device_rows);
     void reset();                                   // empty sequence: zero GDN/conv state, KV length 0 (the current slot)
     // slots (QwenOptions::n_slots): every call below works on the current slot's sequence. Switching is O(1) (the
     // state buffers swap) and stream-ordered; not between a forward_n and its commit.
@@ -278,6 +281,9 @@ private:
     QwenOptions o_;
     Weights w_;
     const TensorInfo * emb_ = nullptr;
+    float * clef_dst_ = nullptr;
+    int clef_left_ = 0;
+    void clef_append(int n);
     hipStream_t st_ = nullptr;
     int n_past_ = 0;
     int pos_off_ = 0;                      // RoPE position - KV row (images)

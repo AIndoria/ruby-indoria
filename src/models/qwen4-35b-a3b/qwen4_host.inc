@@ -415,6 +415,45 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     return logits_.as<float>();
 }
 
+// Hidden extraction based on @tolylee's Clef-2 prototype (discussion #46).
+void Qwen35::clef_append(int n) {
+    if (n > clef_left_) throw std::runtime_error("Clef hidden row overflow");
+    const size_t cells = (size_t)n * c_.n_embd;
+    G9_CK(hipMemcpyAsync(clef_dst_, xn_.p, cells * sizeof(float), hipMemcpyDeviceToDevice, st_));
+    clef_left_ -= n;
+    clef_dst_ += cells;
+}
+
+void Qwen35::clef_rows(const clef::Record & record, float * device_rows) {
+    const int n = (int)record.ids.size();
+    const int32_t * ids = record.ids.data();
+    if (f_.arch() != "clef2" || split_ || comm_ || n < 1 || n > o_.n_ctx || !device_rows || clef_dst_)
+        throw std::runtime_error("Clef requires one card and one complete record");
+    reset();
+    clef_dst_ = device_rows;
+    clef_left_ = n;
+    try {
+        int offset = 0;
+        for (const auto & im : record.images) {
+            const int64_t count = (int64_t)im.nx * im.ny;
+            if (im.at < offset || im.nx < 1 || im.ny < 1 || count > n - im.at ||
+                im.rows.size() != size_t(count) * c_.n_embd)
+                throw std::runtime_error("invalid Clef vision span");
+            if (offset < im.at) q4_prefill(ids + offset, im.at-offset, false, nullptr);
+            q4_prefill_image(im.rows.data(), im.nx, im.ny, false);
+            offset = im.at + int(count);
+        }
+        if (offset < n) q4_prefill(ids + offset, n-offset, false, nullptr);
+        G9_CK(hipStreamSynchronize(st_));
+        if (clef_left_) throw std::runtime_error("incomplete Clef hidden rows");
+    } catch (...) {
+        clef_dst_ = nullptr;
+        hipStreamSynchronize(st_);
+        throw;
+    }
+    clef_dst_ = nullptr;
+}
+
 void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
@@ -432,7 +471,8 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
         q4_body(n, pos4, n_past_, 1);
     }
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
+    if (clef_dst_) clef_append(n);
+    else mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
 }
 
@@ -457,7 +497,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
                 G9_CK(hipStreamSynchronize(st_));
             }
             commit(k);
-            if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+            if (!clef_dst_ && s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
             if (mtp_on_ && mtp_pairs) pairs(h_n(0), k, toks + s, p0);
             s += k;
         }
@@ -482,6 +522,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         q4_body(P, pos4, n_past_, 2);
+        if (clef_dst_) clef_append(P);
         if (c.ple_layer >= 0) ple_commit(toks + s, P);
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
@@ -491,7 +532,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
                 else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
-        if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
+        if (!clef_dst_ && s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;

@@ -103,7 +103,7 @@ struct GenReq {
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
-static std::string b64_decode(const std::string & s) {
+std::string b64_decode(const std::string & s) {
     std::string out;
     out.reserve(s.size() * 3 / 4);
     uint32_t acc = 0; int nb = 0;
@@ -3062,7 +3062,9 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
+int clef_main(int argc, char ** argv);
 int main(int argc, char ** argv) {
+    if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on

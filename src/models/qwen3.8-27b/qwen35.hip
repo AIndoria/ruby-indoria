@@ -4,6 +4,7 @@
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
+#include "../clef/clef.h"
 #include "gemm.h"
 #include "../qwen4-35b-a3b/dflash2.h"
 #include <cstdio>
@@ -2426,7 +2427,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                                                        " in this version (G9_LOAD_CHECK=0 loads it anyway)");
         }
     };
+    // The dedicated decision head owns these tensors, never the Qwen trunk.
+    auto clef_head = [&](const TensorInfo & t) {
+        return f.arch() == "clef2" && (t.name.rfind("decision.",0)==0 ||
+            t.name.rfind("dec.blk.",0)==0 || t.name=="token_types.weight");
+    };
     kernel_check(f, [&](const TensorInfo & t) {
+        if (clef_head(t)) return false;
         if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") return false;
         const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
         return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
@@ -2436,6 +2443,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         [&](const TensorInfo & t) {
             if (ts_rank_ == 1 && !rs_ && (t.name == "output.weight" || t.name == "token_embd.weight")) return true;   // the head: rank 0
             if (t.name == "token_embd.weight") return !tied;
+            if (clef_head(t)) return true;
             if (t.name == "per_layer_token_embd.weight") return true;   // qwen4exp n-gram table: host mmap (a split model's file 2)
             if (t.name.rfind("blk.", 0) == 0) {   // G9_LAYERS: a block outside the slice is not loaded
                 const int b = slice_index(std::stoi(t.name.substr(4)));

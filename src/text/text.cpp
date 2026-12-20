@@ -25,11 +25,12 @@ Text::Text(const std::string & path) {
         gguf_init_params gp = {true, nullptr};
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
-            if (k >= 0 && std::string(gguf_get_val_str(g, k)) == "inkling2_loop") {
+            const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
+            if (arch == "inkling2_loop" || arch == "clef2") {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(o.key, sizeof(o.key), "general.architecture");
-                snprintf(o.val_str, sizeof(o.val_str), "inkling2");
+                snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : "inkling2");
                 ov.push_back(o);
                 ov.push_back(llama_model_kv_override{});   // terminator: empty key
             }

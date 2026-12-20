@@ -62,7 +62,7 @@ static int count_blocks(const GGUFFile & f) {
 
 static QwenConfig load_qwen(const GGUFFile & f) {
     QwenConfig c;
-    c.qwen4 = f.arch() == "qwen4exp";
+    c.qwen4 = f.arch() == "qwen4exp" || f.arch() == "clef2";
     c.moe = f.arch() == "qwen35moe" || c.qwen4;
     c.n_layer_all = (int) f.get_int(".block_count");
     c.n_nextn = (int) f.get_int(".nextn_predict_layers", 0);
@@ -357,6 +357,19 @@ static FlintConfig load_flint(const GGUFFile & f) {
         if (b >= c.n_dense_lead) need(f.at(p + "ffn_gate_exps.weight").ne[2] == c.n_expert, p + "ffn_gate_exps shape");
     }
     return c;
+}
+
+// Clef-2 is decision-only. Keep normal chat and generation entry points closed to it.
+ModelConfig load_clef_config(const GGUFFile & f) {
+    if (f.arch() != "clef2") throw std::runtime_error("expected Clef-2 GGUF");
+    ModelConfig m;
+    m.arch = Arch::QWEN35;
+    m.qwen = load_qwen(f);
+    if (m.qwen.n_embd != 2048 || f.get_int(".decision.routing_block_count") != 2 ||
+        f.get_int(".decision.block_count") != 4 || f.get_int(".decision.head_count") != 16 ||
+        float(f.get_f(".attention.layer_norm_epsilon")) != 1.e-5f)
+        throw std::runtime_error("unsupported Clef decision architecture");
+    return m;
 }
 
 ModelConfig load_config(const GGUFFile & f) {
