@@ -129,7 +129,9 @@ int main(int argc, char ** argv) {
     if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }
-        if (depth + std::max(pp, (int) toks.size() + n_gen) > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
+        // In --pp mode the file contains multiple distinct prompt windows.
+        const int64_t needed = pp > 0 && !check_pf_ ? (int64_t) pp : (int64_t) toks.size() + n_gen;
+        if (depth < 0 || (int64_t) depth + needed > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
         FlintOptions fo; fo.n_ctx = n_ctx;
         if (getenv("G9_FLINT_UB")) fo.n_ubatch = atoi(getenv("G9_FLINT_UB"));
         FlintSpec fs; fs.init(0);   // G9_FLINT_SPEC=k: drafts copied from the context, k a cycle at most (flint_spec.h)
@@ -158,11 +160,29 @@ int main(int argc, char ** argv) {
             for (int j0 = 0; j0 < n; j0 += m.n_ubatch()) m.forward(rt.data() + j0, std::min(m.n_ubatch(), n - j0), false);
         };
         if (pp > 0) {   // warm-up + 2 timed runs, after depth tokens (untimed)
+            const bool text = getenv("G9_PP_TEXT") && atoi(getenv("G9_PP_TEXT"));
+            const bool server = getenv("G9_PP_SERVER") && atoi(getenv("G9_PP_SERVER"));
+            const int off = text && getenv("G9_PP_OFF") ? atoi(getenv("G9_PP_OFF")) : 0;
+            if (off < 0 || (text && (int64_t) depth + pp + 2LL * off > (int64_t) toks.size())) {
+                fprintf(stderr, "Flint: invalid prefill offset or insufficient prompt text\n");
+                return 1;
+            }
+            auto read_text = [&](size_t start, int count) {
+                for (int i = 0; i < count; i += m.n_ubatch())
+                    m.forward(toks.data() + start + i, std::min(m.n_ubatch(), count - i), false);
+            };
             for (int run = 0; run < 3; ++run) {
                 m.reset();
-                if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+                if (depth > 0) {
+                    if (text) read_text(0, depth); else fill(depth, 777u);
+                    G9_CK(hipStreamSynchronize(m.stream()));
+                }
                 auto a = clk::now();
-                fill(pp, 12345u);
+                if (text) {
+                    const size_t pos = depth + (size_t)(2 - run) * off;
+                    read_text(pos, pp - int(server));
+                    if (server) m.decode(toks[pos + pp - 1]);
+                } else fill(pp, 12345u);
                 G9_CK(hipStreamSynchronize(m.stream()));
                 const double s = std::chrono::duration<double>(clk::now() - a).count();
                 fprintf(stderr, "pp%d @ depth %d run %d: %.3f s (%.1f tok/s)\n", pp, depth, run, s, pp / s);
