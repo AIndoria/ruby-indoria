@@ -33,7 +33,7 @@ struct FlintSpec {
 
     // drafts for the text h[0 .. n) into out: the latest longest match of its end (>= mn tokens), the tokens after it
     int find(const int32_t * h, int n, int32_t * out) const {
-        if (dmax <= 0 || n < mn + 1) return 0;
+        if (dmax <= 0 || n <= mn) return 0;
         constexpr int CAP = 32;
         const int32_t last = h[n - 1];
         int best = 0, at = -1;
