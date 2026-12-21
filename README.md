@@ -179,6 +179,7 @@ Clef scores supplied choices with one inference at a time. The reference check i
   <img alt="Key takeaways on MI50. Tool failures fell from 22 to 17 on Qwen4 35B and 7 to 3 on Qwen3.8 27B. Qwen3.5 9B and 4B each matched all 48 replies at eight slots." src="assets/v220-key-light.svg" width="100%">
 </picture>
 
+- **Inkling 2 Mini.** [@AIndoria](https://github.com/AIndoria) shared work across active chat slots in the router, expert projections and top-k selection ([#40](https://github.com/G0ldd1/ruby-gfx906/pull/40)). Greedy replies matched solo runs at 2, 3, 4 and 8 slots over 64 tokens per slot.
 - **Tool calls.** Ruby reads the rendered history in one pass, so a tool name split differently on replay
   needn't send the server back to an earlier checkpoint. The parser also accepts spaces before a closing tool tag.
 - **Thinking budgets.** Set `G9_THINK_ROOM=1` to leave room for an answer. On Qwen3.5 4B this is automatic for
