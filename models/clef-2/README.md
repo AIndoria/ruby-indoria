@@ -1,4 +1,10 @@
-# Clef-2 experimental decision server
+# <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle"> Clef-2 experimental decision server
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Weights on GPU <img width="1000" height="0"> | Projector <img width="1000" height="0"> | Context tested <img width="1000" height="0"> | Labels matched <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **Q4_K_M** | 33.01 GB | 20.89 GB | BF16 · 903 MB | 32,768 | 39/39 |
+
+Clef scores supplied choices with one inference at a time. The reference check includes a repeated record. The context, image and video checks ran separately.
 
 The experimental single-card server accepts the ggml-org Clef-2 Q4_K_M GGUF and optional Clef-2 BF16 projector. It scores allowed options jointly. It cannot generate chat completions. The decoder uses the Qwen4 trunk. The native scoring head uses FP32 GPU projections, attention, normalization and span pooling, plus host lexical lookup and short option reductions.
 

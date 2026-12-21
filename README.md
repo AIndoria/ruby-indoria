@@ -129,6 +129,54 @@ Ruby packs inputs for dense verification, writes small top-k results directly an
 
 [Two-card results, tool calls and test settings](bench/2.2.0.md)
 
+### Quants tested for 2.2.0
+
+Click a model for the GGUF size, results and setup. Sizes exclude the optional vision projector. Qwen speeds are in tok/s on one 32 GB MI50 at 150 W. Flint and Clef were measured separately on development builds.
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-9B</b> · IQ4_XS · 104.5 tok/s · 8 slots</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **IQ4_XS** | 5.17 GB | 104.5 | No head | 930.6 | 0.000662 |
+
+All 48 replies matched the single-worker run with eight slots at 8,192 tokens each under a 16 GiB software limit. Image and video tests used a separate 922 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle">&nbsp;<b>Qwen3.5-4B</b> · IQ4_XS · 162.5 tok/s · 8 slots</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **IQ4_XS** | 2.48 GB | 162.5 | No head | 1704.3 | 0.001308 |
+
+All 48 replies matched the single-worker run with eight slots at 8,192 tokens each under a 16 GiB software limit. Image and video tests used a separate 676 MB BF16 projector. [Setup](models/qwen3.5/README.md) · [Measurements](bench/2.2.0.md)
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6a7166893cf1b834b1a7dfff/B8aWcllku8aYdub8_vi2A.png" alt="RecursiveSI" width="20" height="20" align="absmiddle">&nbsp;<b>Flint 40B</b> · UD-Q4_K_XL · one slot · experimental</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Decode with MTP <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **UD-Q4_K_XL** | 25.05 GB | 123.8¹ | No head | Unmeasured | 0.252635 |
+
+¹ Median tok/s across 523 logged generations in the single-slot agent and tool run with `G9_FLINT_SPEC=7`, including failed tasks. The prompts and generation lengths varied. This is a different workload from Qwen plain decode. Flint missed the quality target and can repeat tool calls. [Setup and limits](models/flint/README.md)
+
+</details>
+
+<details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/650bb539ba3bc336065efadd/kMhNB7BzPxsPBeg0Kc982.png" alt="Cloudflare" width="20" height="20" align="absmiddle">&nbsp;<b>Clef-2</b> · Q4_K_M · decision scoring · experimental</summary>
+
+| Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Weights on GPU <img width="1000" height="0"> | Projector <img width="1000" height="0"> | Context tested <img width="1000" height="0"> | Labels matched <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| **Q4_K_M** | 33.01 GB | 20.89 GB | BF16 · 903 MB | 32,768 | 39/39 |
+
+Clef scores supplied choices with one inference at a time. The reference check includes a repeated record. The context, image and video checks ran separately. [SystemOne API](models/clef-2/README.md)
+
+</details>
+
 ### Earlier comparisons with llama.cpp
 
 <picture>

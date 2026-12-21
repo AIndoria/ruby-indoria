@@ -1,4 +1,11 @@
-# Qwen3.5 9B and 4B on one MI50
+# <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="Qwen" width="20" height="20" align="absmiddle"> Qwen3.5 9B and 4B on one MI50
+
+| Model <img width="1000" height="0"> | Quant <img width="1000" height="0"> | Size <img width="1000" height="0"> | Decode <img width="1000" height="0"> | Prefill (512) <img width="1000" height="0"> | Quality (KLD) <img width="1000" height="0"> |
+|---|--:|--:|--:|--:|--:|
+| 9B | IQ4_XS | 5.17 GB | 104.5 | 930.6 | 0.000662 |
+| 4B | IQ4_XS | 2.48 GB | 162.5 | 1704.3 | 0.001308 |
+
+One 32 GB MI50 at 150 W, tok/s, plain decode. Sizes exclude the vision projector.
 
 Use the 9B for the stronger tool result or the 4B for faster plain decode. On the same 286 tool requests,
 9B had 4 failures and 4B had 12. The tested IQ4_XS files have no MTP head.
