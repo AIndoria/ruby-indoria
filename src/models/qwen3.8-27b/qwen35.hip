@@ -2607,7 +2607,9 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (mtp_on_) { mtpe_.alloc(NB * E * 4); cat_.alloc(NB * (c.qwen4 ? c.hc : 1) * 2 * E * 4); mtph_.alloc(HW * 4); mtplog_.alloc((size_t) c.n_vocab * 4); }
     hpend_.alloc(HW * 4); hcat_.alloc(NB * HW * 4);
     tkv_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4); tki_.alloc(((size_t) ((c.n_vocab + 4095) / 4096) + 1) * 512 * 4);
-    G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4));
+    const bool direct_tk = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
+    G9_CK(hipHostMalloc((void **) &tk_host_, 1024 * 4, direct_tk ? (hipHostMallocMapped | hipHostMallocCoherent) : hipHostMallocDefault));
+    if (direct_tk) G9_CK(hipHostGetDevicePointer((void **) &tk_mapped_, tk_host_, 0));
     scores_.alloc((size_t) c.n_head * o.n_ctx * 4);
     attn_part_.alloc((size_t) attn_nch() * std::max<size_t>(NM, BMAX) * c.n_head * (c.head_dim + 2) * 4);   // k_attn_split(q): <= attn_nch() chunks, NMAX tokens or BMAX batched columns
     attn_old_ = !kvq8_ && (getenv("G9_ATTN_OLD") != nullptr || c.head_dim != 256 || c.n_head / c.n_head_kv > 8);
@@ -3170,6 +3172,24 @@ void Qwen35::layer_ffn(int il, int nt) {
     ffn_dense(il, nt, "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", t_.as<float>());
 }
 
+// Forward verification: keep activations in registers through the
+// SwiGLU and Q8 conversion. Each group of four lanes owns one Q8 block.
+template<bool Glu>
+__global__ void k_ffn_pack8(const float4 *g, const float4 *u, block_q8_1 *dst, int groups) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= groups) return;
+    const float4 ga = g[2*i], gb = g[2*i+1], ua = u[2*i], ub = u[2*i+1];
+    float v[8] = {ga.x,ga.y,ga.z,ga.w,gb.x,gb.y,gb.z,gb.w};
+    const float a[8] = {ua.x,ua.y,ua.z,ua.w,ub.x,ub.y,ub.z,ub.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float x = v[j];
+        if constexpr (Glu) v[j] = a[j] * (x / (1.0f + __expf(-x)));
+        else v[j] = (x / (1.0f + expf(-x))) * a[j];
+    }
+    q8_1_store8(v, dst, i);
+}
+
 void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const char * down, float * out) {
     if (rs_ && !c_.moe) { ffn_dense_rs(il, nt, gate, up, down, out); return; }
     const int E = c_.n_embd;
@@ -3182,6 +3202,20 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     }
     mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
     const int n = nt * F;
+    static const bool pack = !getenv("G9_DENSE_PACK") || atoi(getenv("G9_DENSE_PACK"));
+    if (pack && !c_.moe && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
+        const DevMat & Wd = M(dn);
+        if (Wd.quant() && Wd.L.K == F) {
+            const float4 *g = fg_.as<float4>(), *u = fu_.as<float4>();
+            const int groups = n / 8, blocks = (groups + 127) / 128;
+            if (mv_q8_glu_ok(Wu, Wg))
+                k_ffn_pack8<true><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
+            else k_ffn_pack8<false><<<blocks,128,0,st_>>>(g,u,(block_q8_1 *)q8_.p,groups);
+            q8_src_ = nullptr;
+            mv_q8(Wd, 0, q8_.p, F / QK8, out, Wd.L.N, nt, st_);
+            return;
+        }
+    }
     if (nt > 1 && mv_q8_glu_ok(Wu, Wg))   // decode() fuses this pair: its epilogue formula
         k_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
     else k_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), n);
@@ -4123,8 +4157,15 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     // all rows in one launch a pass; pass 2 writes after the rows' candidates (rows x K <= 512: the buffers hold 512 a block + 512)
     k_topk<4><<<dim3(nb, nrows), 1024, 0, st_>>>(src, stride, nullptr, n, K, cv, ci, m);
     float * fv = cv + (size_t) nrows * m; int * fi = ci + (size_t) nrows * m;
+    // Each final winner is stored once. For greedy/verify and draft
+    // top-2, let pass two publish into coherent host memory directly.
+    // topk_rows synchronizes this stream before the CPU reads the result.
+    // Graph and batched queues use different buffers and keep their copies.
+    const bool direct = tk_mapped_ && host == tk_host_ && K <= 2;
+    if (direct) { fv = tk_mapped_; fi = (int *) (tk_mapped_ + 512); }
     if (m <= 4096) k_topk<4><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
     else k_topk<16><<<dim3(1, nrows), 1024, 0, st_>>>(cv, m, ci, m, K, fv, fi, K);
+    if (direct) return;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
 }
