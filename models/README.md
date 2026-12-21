@@ -1,10 +1,11 @@
 # Models
 
-One folder per supported model: results on an MI50 32 GB against llama.cpp, the KLD quality gate, and the scripts
-to reproduce both.
+[Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
+The table below links to the original llama.cpp comparisons and the separate Qwen3.5 tests.
 
 | Model | Decode, Ruby vs llama.cpp | Folder |
 |---|--:|---|
+| Qwen3.5 9B and 4B (IQ4_XS) | 104.5 and 162.5 tok/s, plain decode at 150 W | [qwen3.5](qwen3.5/README.md) |
 | Qwen4-35B-A3B (UD-Q4_K_XL; 7 quants on its page) | 127.2 vs 59.9 tok/s (2.12×); 160.9 with MTP (2.68×) | [qwen4-35b-a3b](qwen4-35b-a3b) |
 | Qwen3.8-27B (UD-IQ3_XXS) | 38.9 vs 30.3 tok/s (1.28×); 57.6 with MTP (1.90×) | [qwen3.8-27b](qwen3.8-27b) |
 | Inkling 2 Mini (UD-Q4_K_XL) | 84.1 vs 28.1 tok/s (2.99×) | [inkling-2-mini](inkling-2-mini) |

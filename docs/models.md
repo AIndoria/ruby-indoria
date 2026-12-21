@@ -25,6 +25,8 @@ ruby pull qwen4 --dry-run     # the plan: quant, layout, context, files, command
 ruby pull qwen4               # download and record it
 ```
 
+For [Qwen3.5 9B and 4B](../models/qwen3.5/README.md), mount the GGUF directly. These models have no `ruby pull` alias yet.
+
 Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling 2 Mini). What it picks:
 
 | Cards | qwen4 | qwen3.8-27b | inkling |
@@ -34,7 +36,7 @@ Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling
 | 2 x 16 GB | UD-Q4_K_XL split across both cards, 64K | UD-IQ3_XXS on one card, q8_0 KV | GSQ-RCO IQ3_S on one card |
 | 2 x 32 GB | UD-Q4_K_XL on one card, 128K | UD-IQ3_XXS on one card, 128K | UD-Q4_K_XL on one card, 128K |
 
-These are the headline quants of the [README](../README.md#speed) tables: the fastest tested file that fits. On
+These are the headline quants of the [README](../README.md#speed-on-the-mi50) tables: the fastest tested file that fits. On
 two 32 GB cards a model stays on one card (a layer split is slower), so the other card is free for a second model.
 A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
 per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).

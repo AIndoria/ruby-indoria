@@ -15,6 +15,8 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 
 ## Which model file should I download?
 
+For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/README.md). Both passed eight-worker tests with a 16 GiB software limit.
+
 | Card | Model | File |
 |---|---|---|
 | 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 127 tok/s decode, 2.1x llama.cpp, and 161 with MTP |

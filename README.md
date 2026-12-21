@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img alt="v2.1.3" src="https://img.shields.io/badge/release-v2.1.3-d4143f">
+  <a href="https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.0"><img alt="v2.2.0" src="https://img.shields.io/badge/release-v2.2.0-d4143f"></a>
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -25,18 +25,31 @@
 
 ---
 
-On one AMD Instinct MI50 32 GB (gfx906, Vega 20), Ruby runs Qwen4-35B-A3B UD-Q4_K_XL at 159 tok/s in chat, 219 in
-code and 304 in edits with MTP speculative decoding, and reads a 512-token prompt at 1813 tok/s, on the same card and
-GGUF file as the llama.cpp figures in the table below. Without MTP it decodes at 129 tok/s, 2.1x llama.cpp. It loads
-the same GGUF files as llama.cpp and ships as one Docker image with an OpenAI-compatible server. How we measured, and which engines we have not compared against yet:
-[FAQ](docs/faq.md#how-does-it-compare-with-other-engines).
+**Ruby 2.2.0** runs Qwen and Inkling GGUF files on AMD gfx906 cards. It ships as a Docker image with an
+OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
+
+On one MI50 32 GB at 150 W, Qwen4-35B-A3B reads a 512-token prompt at **1,727 tok/s** and writes at
+**159 tok/s** with MTP 1. Qwen3.5 9B writes at **105 tok/s** and 4B at **163 tok/s** without MTP.
+[Measurements against 2.1.3](bench/2.2.0.md) · [Changes and credits](CHANGELOG.md)
+
+## New in 2.2.0
+
+- **Tool calls.** Ruby reads the rendered history in one pass, so a tool name split differently on replay
+  needn't send the server back to an earlier checkpoint. The parser also accepts spaces before a closing tool tag.
+- **Thinking budgets.** Set `G9_THINK_ROOM=1` to leave room for an answer. On Qwen3.5 4B this is automatic for
+  structured JSON with thinking enabled. [How it works](docs/clients.md#thinking-budgets)
+- **Eight slots on one card.** [Qwen3.5 9B and 4B](models/qwen3.5/README.md) each completed 48 requests from
+  eight workers with the same replies as one worker. Tested on a 32 GB MI50 limited to 16 GiB, at 8,192 tokens per slot.
+- **Two cards.** On a Qwen4 row split, other slots can now make progress between chunks of a long prompt.
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
 DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
 an OpenAI-compatible API.
 
-Every kernel is checked against llama.cpp on the same file with a KLD gate, at short context and at 128K
-([results](models/README.md#quality)).
+See [model quality](models/README.md#quality) for the checks against llama.cpp and the context lengths tested.
+
+<details>
+<summary>Previous release comparison at 190 W · Ruby 2.1.3, 2.1.2 and llama.cpp</summary>
 
 <a href="models/qwen4-35b-a3b/README.md">
   <picture>
@@ -59,12 +72,27 @@ with other prompts; its speed hardly changes with the text. Ruby's does: an edit
 340 tok/s in total with 8 slots in 2.1 (306 in 2.0). Seven Qwen4 quants are tested, UD-IQ2_M to UD-Q5_K_XL, and context goes up to 1M
 tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md).
 
+</details>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/v2-vision-dark.svg">
   <img alt="New in Ruby 2.0: images and video for Qwen4-35B-A3B and Qwen3.8-27B, image_url and video_url, an opt-in GPU vision encoder." src="assets/v2-vision-light.svg" width="100%">
 </picture>
 
 ## Speed on the MI50
+
+One MI50 32 GB, 150 W cap, tok/s. Prompt reading uses 512 tokens. Plain decode uses 256 tokens with MTP off.
+
+| Model | Quant | Prompt | Plain decode | With MTP |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B | UD-Q4_K_XL | 1727.4 | 127.5 | 158.7 (depth 1) |
+| Qwen3.8-27B | UD-IQ3_XXS | 307.6 | 36.7 | 53.7 (depth 3) |
+| Qwen3.5-9B | IQ4_XS | 930.6 | 104.5 | No head |
+| Qwen3.5-4B | IQ4_XS | 1704.3 | 162.5 | No head |
+
+[Two-card results, tool calls and test settings](bench/2.2.0.md)
+
+### Earlier comparisons with llama.cpp
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/headline-dark.svg">
@@ -134,7 +162,8 @@ What each release changed: [Releases](https://github.com/G0ldd1/ruby-gfx906/rele
 
 ## What Ruby does
 
-- **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP) and
+- **Models:** Qwen4-35B-A3B (text, images, video, MTP; 7 UD quants), Qwen3.8-27B (text, images, video, MTP),
+  [Qwen3.5 9B and 4B](models/qwen3.5/README.md) (text, images and video) and
   Inkling 2 Mini (text and still images), plus [7 tested fine-tunes](docs/fine-tunes.md)
 - **GPUs:** one or two gfx906 cards ([docs/multi-gpu.md](docs/multi-gpu.md))
 - **Speculative decoding:** MTP, lossless (the output is what the model would pick anyway)
@@ -166,7 +195,10 @@ A single chat does not get faster with the layer split: each token still passes 
 split is refused on Qwen4 in 2.0 (with several slots its replies differed from solo ones, and with one it was slower
 than one card); see [known issues](https://github.com/G0ldd1/ruby-gfx906/issues/24). Numbers and settings: [docs/multi-gpu.md](docs/multi-gpu.md).
 
-Since 2.1.1, for two 32 GB cards and off by default; replies are the same as on one card:
+For 2.2.0 on two 32 GB MI50s, Qwen4 row split reached 181.6 tok/s on chat and 220.0 on code at MTP 4.
+Qwen3.8-27B tensor split reached 69.1 and 82.8 respectively. [Test details](bench/2.2.0.md)
+
+**Earlier 2.1.3 measurements at 190 W** with the two opt-in configurations below:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/v213-gpus-dark.svg">
@@ -180,7 +212,7 @@ Since 2.1.1, for two 32 GB cards and off by default; replies are the same as on 
 
 ## Images and video
 
-Qwen4-35B-A3B and Qwen3.8-27B read pictures (`image_url`) and video (`video_url`) when started with their vision
+Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.5 9B and 4B read pictures (`image_url`) and video (`video_url`) when started with their vision
 projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
 the vision encoder runs on the CPU by default, on the GPU with `G9_VISION_GPU=1` (2-9x faster per image). See [docs/qwen4-vision.md](docs/qwen4-vision.md) and
 [docs/video.md](docs/video.md). For still images on Inkling 2 Mini, load the matching `inkling2v` projector (for example, `--mmproj mmproj-BF16.gguf`) and pass an `image_url` in the chat request.
@@ -232,7 +264,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm
   -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
 ninja -C build g9-server
-build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp 1
+build/bin/g9-server Qwen3.8-27B-UD-IQ3_XXS.gguf --mtp auto
 ```
 
 **Hardware:** developed and tested on one and two Instinct MI50 32 GB; a user runs it on two Radeon Pro VII 16 GB ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22)). A 16 GB card runs Qwen3.8-27B at IQ3_XXS with
@@ -266,6 +298,10 @@ results from your own card and model requests go in [Discussions](https://github
 If Ruby saves you time or money, you can [support it on Ko-fi](https://ko-fi.com/g0ldd1).
 
 ## Credits
+
+Thanks to [@aberthondeleo](https://github.com/aberthondeleo) for [the tool parser fix](https://github.com/G0ldd1/ruby-gfx906/pull/43)
+and [the thinking limit](https://github.com/G0ldd1/ruby-gfx906/pull/44), and to [@urani-dev](https://github.com/urani-dev)
+for [the tool replay report](https://github.com/G0ldd1/ruby-gfx906/issues/48).
 
 Ruby vendors [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) for CPU-side code: the GGUF reader,
 tokenizer, chat templates, sampler and image encoder ([details](third_party/README.md)). The GPU kernels are Ruby's
