@@ -68,9 +68,11 @@ mtmd_input_chunks * Vision::chunks(const common_chat_params & p, const std::vect
     for (size_t i = 0; i < media.size(); ++i) {
         const VisionMedia & md = media[i];
         if (!md.video) {
-            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_, (const unsigned char *) md.bytes.data(), md.bytes.size(), false,
-                                                                            mtmd_helper_init_opt_default());
-            if (!w.bitmap) throw std::runtime_error("could not decode an image (supported: jpg, png, bmp, gif)");
+            auto opt = mtmd_helper_init_opt_default();
+            opt.allow_video = false;
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(ctx_,
+                (const unsigned char *) md.bytes.data(), md.bytes.size(), false, opt);
+            if (!w.bitmap) throw std::runtime_error("could not decode a still image; send videos using video_url");
             if (mtmd_bitmap_is_audio(w.bitmap)) { mtmd_bitmap_free(w.bitmap); throw std::runtime_error("audio input is not supported"); }
             items[i].push_back({(int) bms.size(), std::string()});
             bms.emplace_back(w.bitmap);
