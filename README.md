@@ -25,7 +25,7 @@
 
 ---
 
-**Ruby 2.2.0** runs Qwen and Inkling GGUF files on AMD gfx906 cards. It ships as a Docker image with an
+**Ruby 2.2.0** runs Qwen and Inkling GGUF files and adds experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
 On one MI50 32 GB at 150 W, Qwen4-35B-A3B reads a 512-token prompt at **1,727 tok/s** and writes at
@@ -41,6 +41,32 @@ On one MI50 32 GB at 150 W, Qwen4-35B-A3B reads a 512-token prompt at **1,727 to
 - **Eight slots on one card.** [Qwen3.5 9B and 4B](models/qwen3.5/README.md) each completed 48 requests from
   eight workers with the same replies as one worker. Tested on a 32 GB MI50 limited to 16 GiB, at 8,192 tokens per slot.
 - **Two cards.** On a Qwen4 row split, other slots can now make progress between chunks of a long prompt.
+
+- **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+### Tool calls before and after
+
+Failures in 286 requests per model. A lower count is better. Wrong argument values are counted separately.
+
+| Model | 2.1.3 | 2.2.0 candidate | Fewer failures |
+|---|---:|---:|---:|
+| Qwen4 35B | 22 | 17 | 5 |
+| Qwen3.8 27B | 7 | 3 | 4 |
+| Qwen3.5 9B | 4 | 4 | 0 |
+| Qwen3.5 4B | 13 | 12 | 1 |
+
+### What changed in practice
+
+| Case | 2.1.3 | 2.2.0 |
+|---|---|---|
+| Replaying a Bash or Grep call | Splitting the prompt into parts could change the tokens on replay | Ruby tokenizes the rendered history together to preserve the shared prefix |
+| Missing or duplicate tool arguments | The grammar allowed both | For up to eight arguments, the Qwen grammar requires every mandatory name and rejects repeats |
+| A space before `</tool_call>` | The grammar allowed it but the parser could reject it | The parser accepts it |
+| Long prompts on Qwen4 row split | Other slots waited through prompt reading | Other slots can decode between prompt chunks |
+| Qwen3.8 27B with automatic MTP | Depth 1 | Depth 3 with the built-in head |
+
+The Qwen4 memory change targets a single slot with the cache on the GPU and no drafter. In a separate test with a 16 GiB software limit and 47,104 context, Ruby kept the full 1,024-token prompt chunk, passed retrieval and matched the top token at all 31 positions. This used a substitute model shard. No physical 16 GB speedup was measured.
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
 DeltaNet layers, split-K attention and MTP speculative decoding. It repacks the weights losslessly at load and serves
@@ -83,12 +109,23 @@ tokens with the KV cache in host RAM. Details: [Qwen4-35B-A3B](models/qwen4-35b-
 
 One MI50 32 GB, 150 W cap, tok/s. Prompt reading uses 512 tokens. Plain decode uses 256 tokens with MTP off.
 
-| Model | Quant | Prompt | Plain decode | With MTP |
-|---|---|---:|---:|---:|
-| Qwen4-35B-A3B | UD-Q4_K_XL | 1727.4 | 127.5 | 158.7 (depth 1) |
-| Qwen3.8-27B | UD-IQ3_XXS | 307.6 | 36.7 | 53.7 (depth 3) |
-| Qwen3.5-9B | IQ4_XS | 930.6 | 104.5 | No head |
-| Qwen3.5-4B | IQ4_XS | 1704.3 | 162.5 | No head |
+These comparisons use the Qwen candidate tested before the experimental Flint and Clef ports were combined. Each arrow shows 2.1.3 → 2.2.0 in tok/s.
+
+| Model | File | Prompt reading | Plain decode | MTP 1 | MTP 3 |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | UD-Q4_K_XL | 1704.3 → 1727.4 | 126.5 → 127.5 | 159.6 → 158.7 | — |
+| Qwen3.8-27B | UD-IQ3_XXS | 307.5 → 307.6 | 36.7 → 36.7 | 50.7 → 51.2 | 53.4 → 53.7 |
+| Qwen3.5-9B | IQ4_XS | 933.0 → 930.6 | 103.9 → 104.5 | — | — |
+| Qwen3.5-4B | IQ4_XS | 1705.0 → 1704.3 | 160.8 → 162.5 | — | — |
+
+Ruby packs inputs for dense verification, writes small top-k results directly and combines the last row operations on Qwen4. Overall decode speeds stayed close to 2.1.3.
+
+**Two 32 GB MI50s.** The mean covers chat, code and editing with MTP off and at depth 4.
+
+| Model and split | Chat, MTP 4 | Code, MTP 4 | Edit, MTP 4 | Mean, MTP 0 and 4 |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B, row | 182.3 → 181.6 | 219.7 → 220.0 | 326.0 → 328.3 | 192.8 → 192.7 |
+| Qwen3.8-27B, tensor | 68.8 → 69.1 | 82.6 → 82.8 | 94.4 → 94.5 | 68.6 → 68.8 |
 
 [Two-card results, tool calls and test settings](bench/2.2.0.md)
 

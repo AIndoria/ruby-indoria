@@ -2,6 +2,13 @@
 
 ## 2.2.0
 
+**Experimental models**
+
+- **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Ruby packs inputs for dense verification, writes small top-k results directly and combines the last row operations on Qwen4. Overall decode speeds stayed close to 2.1.3.
+
 **Tool calls.** Ruby tokenizes the rendered history together to avoid splitting a tool name differently
 when a client sends it back ([#48](https://github.com/G0ldd1/ruby-gfx906/issues/48), reported by @urani-dev).
 The parser accepts spaces before a closing tool tag, by @aberthondeleo

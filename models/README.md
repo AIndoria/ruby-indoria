@@ -1,5 +1,12 @@
 # Models
 
+## Experimental ports
+
+- **[Flint 40B](flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+## Chat benchmarks
+
 [Ruby 2.2.0 measurements](../bench/2.2.0.md) cover five models, including quality checks for Inkling.
 The table below links to the original llama.cpp comparisons and the separate Qwen3.5 tests.
 
