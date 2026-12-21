@@ -251,5 +251,20 @@ int main(int argc, char ** argv) {
             CHECK(roundtrip, ("tool preserves " + v).c_str());
         }
     }
+    {   // Reject over-budget schema patterns at conversion, before the sampler sees them.
+        const auto string_pattern = [](const char * pattern) {
+            return common_json{{"type", "string"}, {"pattern", pattern}};
+        };
+        bool bounded = false;
+        try { (void) json_schema_to_grammar(string_pattern("^a{257}$")); }
+        catch (const std::invalid_argument &) { bounded = true; }
+        CHECK(bounded, "schema rejects a pattern exceeding the repetition budget");
+        bool ambiguous = false;
+        try { (void) json_schema_to_grammar(string_pattern("^(ab?){2}$")); }
+        catch (const std::invalid_argument &) { ambiguous = true; }
+        CHECK(ambiguous, "schema rejects nested repetition");
+        CHECK(!json_schema_to_grammar(string_pattern("^[0-9]{2,6}$")).empty(),
+              "schema accepts a normal bounded pattern");
+    }
     return fails != 0;
 }
