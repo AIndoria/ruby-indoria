@@ -3675,8 +3675,17 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
                 G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
                 G9_CK(hipMemcpyAsync(hpend_.p, xn_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
                 const int po = pos_off_; pos_off_ = 0;   // the MTP row's positions are the image row's (img_pos_)
-                set_img_pos(&pos[4 * i], 16);
-                mtp(hcat_.as<float>(), nullptr, 1, n_past_ - 1, false, embd + (size_t) i * E);
+                try {
+                    set_img_pos(&pos[4 * i], 16);
+                    mtp(hcat_.as<float>(), nullptr, 1, n_past_ - 1, false, embd + (size_t) i * E);
+                } catch (...) {
+                    img_pos_ = nullptr;
+                    pos_off_ = po;
+                    (void) hipStreamSynchronize(st_);
+                    if (split_) (void) hipStreamSynchronize(alt_st_);
+                    go_home();
+                    throw;
+                }
                 img_pos_ = nullptr; pos_off_ = po;
                 G9_CK(hipStreamSynchronize(st_));   // pos[] / embd rows are read by async copies
             }
@@ -3738,6 +3747,8 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
 const float * Qwen35::decode(int token, const float * embd, const int * pos4in) {
     if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode(token, embd, pos4in); });
     if (c_.qwen4) return q4_decode(token, embd, pos4in);
+    // Refuse before GDN layers advance recurrent state.
+    if (n_past_ >= o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }

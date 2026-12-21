@@ -609,14 +609,13 @@ private:
             m_->row_to_host(row, lg.data());
             out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), t, j.r.logprobs));
         }
+        const size_t before_piece = out.text.size();
         out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++out.n_gen;
         const int lsi = (int) (&S - S_.data());
         if (lsi >= 0 && lsi < (int) S_.size()) live_[lsi].n_decoded.store(out.n_gen, std::memory_order_relaxed);
-        for (auto & s : j.r.stop) {
-            const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-            if (p != std::string::npos) { out.text.resize(p); out.finish = "stop"; out.stop_word = s; S.done = true; return false; }
+        if (trim_new_stop(out.text, before_piece, j.r.stop, out.stop_word)) {
+            out.finish = "stop"; S.done = true; return false;
         }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; }
         if (j.think_budget > 0) {
@@ -2255,6 +2254,7 @@ public:
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                const size_t before_piece = out.text.size();
                 out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
@@ -2263,14 +2263,7 @@ public:
                 static const std::string TXB = "<|content_text|>";
                 const size_t tb = out.text.rfind("<|content_");
                 const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-                for (auto & s : r.stop) {
-                    const bool ctl = s.compare(0, 2, "<|") == 0;
-                    if (!ctl && !in_text) continue;
-                    size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-                    if (!ctl) from = std::max(from, tb + TXB.size());
-                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; stopped = true; break; }
-                }
+                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
@@ -2446,20 +2439,14 @@ private:
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+        const size_t before_piece = out.text.size();
         out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
         ++out.n_gen;
         // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
         static const std::string TXB = "<|content_text|>";
         const size_t tb = out.text.rfind("<|content_");
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-        for (auto & s : r.stop) {
-            const bool ctl = s.compare(0, 2, "<|") == 0;
-            if (!ctl && !in_text) continue;
-            size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-            if (!ctl) from = std::max(from, tb + TXB.size());
-            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-            if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; S.done = true; return false; }
-        }
+        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);

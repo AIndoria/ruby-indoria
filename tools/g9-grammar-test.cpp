@@ -170,6 +170,28 @@ int main(int argc, char ** argv) {
         catch (const std::exception &) {}
         CHECK(ok, "args: the parser reads the any-order call with every argument");
     }
+    // Issue 48: a replayed Anthropic tool name must still merge with '='.
+    for (const char * name : {"Bash", "Grep"}) {
+        auto req = g9api::json::parse(R"({"max_tokens":128,"messages":[
+          {"role":"user","content":"Find the file."},
+          {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"ls"}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"a.py"}]}],
+          "tools":[{"name":"Bash","description":"Find files","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]})");
+        req["messages"][1]["content"][0]["name"] = name;
+        req["tools"][0]["name"] = name;
+        const auto converted = g9api::anthropic_to_oai(req);
+        auto replay = in;
+        replay.messages = common_chat_msgs_parse_oaicompat(common_json::parse(converted.at("messages").dump()));
+        replay.tools = common_chat_tools_parse_oaicompat(common_json::parse(converted.at("tools").dump()));
+        const auto hist = common_chat_templates_apply(tx.templates(), replay);
+        const auto actual = tx.prompt_tokens(hist);
+        const auto boundary = ids(std::string("<function=") + name + ">");
+        CHECK(actual == ids(hist.prompt.str()), "Anthropic tool history matches whole prompt");
+        CHECK(std::search(actual.begin(), actual.end(), boundary.begin(), boundary.end()) != actual.end(),
+              "Anthropic history retains merged function name");
+        CHECK(std::find(boundary.begin(), boundary.end(), name[0] == 'B' ? 52696 : 88838) != boundary.end(),
+              "Qwen4 merged =B or =G token");
+    }
     {   // the prompt as one text, as the model's tokenizer does; a user part with special-token text on its own as text
         common_chat_templates_inputs ti = in;
         ti.messages = common_chat_msgs_parse_oaicompat(common_json::parse(R"([{"role":"system","content":"Be terse."},{"role":"user","content":"List the files."},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls -la\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"a.py"}])"));
