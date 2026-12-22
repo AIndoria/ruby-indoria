@@ -14,6 +14,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Matvec layout and kernels (decode, MTP verify)
 
+**Comparing Qwen tune tables.** Leaving `G9_TUNE` unset lets `g9-gen` look for `<model-stem>.tune` in `../tune/` and then `../../tune/` relative to the executable. Both runs can pick up the same table. Set `G9_TUNE=` (empty) for the built-in choices and `G9_TUNE=/path/to/model.tune` for the tuned run. Check the startup log for the table path and entry count. An empty setting skips the lookup silently. Thanks to [glock2how](https://github.com/G0ldd1/ruby-gfx906/discussions/2#discussioncomment-20602957) for flagging this.
+
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_LAYOUT` | unset (per type and shape table in `pick_layout`) | `v4` forces the v4 (lane = row) layout for every matrix. `row` forces the fork's ROW layout wherever it applies. | A/B a layout against the measured table. | debug |
