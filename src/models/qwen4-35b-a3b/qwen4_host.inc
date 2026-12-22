@@ -631,13 +631,19 @@ bool Qwen35::q4_moe(int il, int nt) {
         return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64;
     };
     const bool e8 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0;   // an all-Q8_0 MTP head file
-    // G9_Q6_FUSE=1: all-Q6_K routed experts (UD-Q5_K_XL's layers 32-39) through k_q4_gu / k_q4_down too, with a Q8_0
-    // shared expert, instead of layer_moe's generic path (Q4K<Q6_K> reads the paired 512-value v4 superblocks)
-    static const bool q6f = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
-    const bool g6 = q6f && tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K && Sg.L.type == GGML_TYPE_Q8_0;
+    if (tg == GGML_TYPE_Q6_K) {
+        // The fused expert path changes greedy output for Q5_K_XL's all-Q6_K layers.
+        // Keep these layers on layer_moe until their fused arithmetic passes identity.
+        static const bool requested = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
+        if (requested) {
+            static const int logged = fprintf(stderr, "qwen4: G9_Q6_FUSE requested; Q6_K gate/up use the stock expert path (greedy identity)\n");
+            (void) logged;
+        }
+        return false;
+    }
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
-    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K || g6) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
+    if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
     if (!kq(Wg, tg, E, F) || !kq(Wu, tg, E, F) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes || !kq(Wd, td, F, E)) return false;
     }
     const ggml_type ts = Sg.L.type;   // the shared expert: Q8_0, or Q5_K (blk.40, the MTP layer)
@@ -712,7 +718,7 @@ bool Qwen35::q4_moe(int il, int nt) {
     static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
     static const int gmin = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : 8;   // from B = gmin (B = 2 / 4 lose 4 / 1 %)
     // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
-    // grouped GU choices and the Q6_K GU path. The Q8_0 draft layer is excluded.
+    // grouped GU choices. The Q8_0 draft layer is excluded.
     static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
     const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
                        !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
@@ -728,11 +734,6 @@ bool Qwen35::q4_moe(int il, int nt) {
     if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
             !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
         q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
-    else if (g6) {   // k_q4_gu_g takes Q4_K / Q5_K only
-        static bool said = false;
-        if (!said) { said = true; fprintf(stderr, "qwen4: Q6_K gate / up experts on the fused path (G9_Q6_FUSE=1)\n"); }
-        Q4_GU(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0);
-    }
     else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
         q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
     else if (pair_gu) {

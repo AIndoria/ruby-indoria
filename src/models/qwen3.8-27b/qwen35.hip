@@ -2348,7 +2348,6 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     if (!flag || strcmp(flag, "1") || !c.qwen4 || !c.moe || c.gate_up_merged || c.n_expert_used != 8 ||
         E != Q4_E || F != 512 || c.shexp_ff != F || ne < 8 || getenv("G9_MOE_LOOP") ||
         (getenv("G9_MOE_FUSE") && !atoi(getenv("G9_MOE_FUSE"))) || (getenv("G9_MOE_MMQ") && !atoi(getenv("G9_MOE_MMQ")))) return names;
-    const bool q6f = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
     auto fits = [](const TensorInfo & t, int k, int n, int m) {
         if (t.ne[0] != k || t.ne[1] != n || t.ne[2] != m || t.ne[3] != 1) return false;
         const V4Layout v = weight_layout(t);
@@ -2358,8 +2357,7 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     };
     for (int i = 0; i < c.n_layer; ++i) {
         const auto & g = f.at(L(i, "ffn_gate_exps.weight")), & u = f.at(L(i, "ffn_up_exps.weight")), & d = f.at(L(i, "ffn_down_exps.weight"));
-        const bool g6 = q6f && g.type == GGML_TYPE_Q6_K && d.type == GGML_TYPE_Q6_K;
-        if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K || g6) ||
+        if (g.type != u.type || !(g.type == GGML_TYPE_Q4_K || g.type == GGML_TYPE_Q5_K) ||
             !(d.type == GGML_TYPE_Q5_K || d.type == GGML_TYPE_Q6_K)) continue;
         if (!fits(g, E, F, ne) || !fits(u, E, F, ne) || !fits(d, F, E, ne) ||
             !fits(f.at(L(i, "ffn_gate_shexp.weight")), E, F, 1) || !fits(f.at(L(i, "ffn_up_shexp.weight")), E, F, 1) ||
