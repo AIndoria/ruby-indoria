@@ -17,6 +17,7 @@ struct TensorSlice { int dim = -1; int64_t chunk = 0; bool same = false, full = 
 
 class Weights {
 public:
+    void recode_experts(hipStream_t s);
     // is_mat: tensors multiplied as matrices (v4 layout); others with n_dims <= 2 become fp32 arrays.
     // skip: tensors not uploaded at all (e.g. the token embedding, looked up on the host).
     // r11: complete routed expert triples validated by the Qwen4 loader.

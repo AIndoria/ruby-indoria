@@ -10,6 +10,7 @@ namespace g9 {
 struct DevMat {
     V4Layout L;
     const uint8_t * d = nullptr;
+    bool nv4_bias = false;  // device-only representation, set once before sharing weights
     bool quant() const;            // activations go in as q8_1 (else fp32)
     const uint8_t * mat(int64_t m) const { return d + (size_t) m * L.mat_bytes; }
 };
@@ -100,5 +101,7 @@ void tune_record(bool on);   // on: clear, then count the lookups by (key, type,
 std::string tune_seen();     // "key type/NxK count" lines
 void mv_set_wide(bool on);   // 5 to 8 columns in one launch (mv_wide.inc; G9_MV_WIDE), for A/B
 void mv_force_generic(bool on);   // A/B: the vecdotq baseline for every type (also G9_GENERIC=1)
+
+bool recode_expert(DevMat & W, hipStream_t s);
 
 } // namespace g9

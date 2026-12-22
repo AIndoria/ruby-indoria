@@ -39,18 +39,17 @@ template <ggml_type T> struct Mmq { static constexpr bool ok = false; };
 
 // ---- NVFP4 (g = 1, W = 9): d[4] ue4m3 @0 (one a 16 weights), qs[32] @4. Sub-block is (16 weights): bytes 4 + 8 is ..
 // + 7, low nibbles weights 0..7, high nibbles 8..15 (Fast<NVFP4>::block). q[8 ib + i] pairs with the q8_1 int MQ(ib, i).
-template <> struct Mmq<GGML_TYPE_NVFP4> {
+template <bool Packed> struct Nv4Mmq {
     static constexpr bool ok = true;
     static constexpr int NS = 4;
     static __device__ __forceinline__ void decode(const uint32_t * w, int (&q)[16], float (&d)[NS]) {
-        const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // kvalues_fp4 (as Fast<NVFP4>)
 #pragma unroll
         for (int is = 0; is < 4; ++is) {
             const uint32_t q0 = w[1 + 2 * is], q1 = w[2 + 2 * is];
-            q[4 * is + 0] = tab16(q0 & 0x0F0F0F0Fu, t);          // weights 0..3   <-> MQ(ib, i8 + 0)
-            q[4 * is + 1] = tab16(q1 & 0x0F0F0F0Fu, t);          // weights 4..7   <-> MQ(ib, i8 + 1)
-            q[4 * is + 2] = tab16((q0 >> 4) & 0x0F0F0F0Fu, t);   // weights 8..11  <-> MQ(ib, i8 + 2)
-            q[4 * is + 3] = tab16((q1 >> 4) & 0x0F0F0F0Fu, t);   // weights 12..15 <-> MQ(ib, i8 + 3)
+            q[4 * is + 0] = decode_nv4<Packed>(q0);          // weights 0..3   <-> MQ(ib, i8 + 0)
+            q[4 * is + 1] = decode_nv4<Packed>(q1);          // weights 4..7   <-> MQ(ib, i8 + 1)
+            q[4 * is + 2] = decode_nv4<Packed>((q0 >> 4));   // weights 8..11  <-> MQ(ib, i8 + 2)
+            q[4 * is + 3] = decode_nv4<Packed>((q1 >> 4));   // weights 12..15 <-> MQ(ib, i8 + 3)
             d[is] = ggml_cuda_ue4m3_to_fp32((uint8_t) (w[0] >> (8 * is)));   // ggml's conversion (the Fast LDS table's)
         }
     }
@@ -67,6 +66,8 @@ template <> struct Mmq<GGML_TYPE_NVFP4> {
         }
     }
 };
+template <> struct Mmq<GGML_TYPE_NVFP4> : Nv4Mmq<false> {};
+template <> struct Mmq<NV4_PACK> : Nv4Mmq<true> {};
 
 // ---- Q8_0 (g = 2, W = 17): block 0 d @0, qs @2..33 (unaligned: alignbyte); block 1 d @34, qs @36..67 (aligned)
 template <> struct Mmq<GGML_TYPE_Q8_0> {

@@ -1959,6 +1959,8 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     w_.load(f, inkling_is_mat,
         [&](const TensorInfo & t) { return t.name == "token_embd.weight"; });
+    if (const char * mode = getenv("G9_INK_NV4"))
+        if (std::string(mode) == "1") w_.recode_experts(st_);
     emb_ = &f.at("token_embd.weight");
     // the visits: blocks before the core once, the core loop_count times, the rest once
     std::vector<int> order;

@@ -259,14 +259,22 @@ template <> struct Fast<GGML_TYPE_Q8_0> {
 // ---- NVFP4 (64-weight blocks, g = 1): d[4] (ue4m3, one a 16 weights)@0, qs[32]@4
 // generic: 2 vec_dot calls (iqs 0, 4), each 2 16-sub-blocks: sum += (ue4m3(d[is]) * dy) * sumi; the ue4m3 values come
 // from an LDS table filled with ggml's own conversion (bit-identical), the fp4 values from tab16 (kvalues_fp4)
-template <> struct Fast<GGML_TYPE_NVFP4> {
+template <bool Packed> __device__ __forceinline__ int decode_nv4(uint32_t q) {
+    if constexpr (Packed) {
+        // Biased bases are 116..136. Adding zero or four cannot carry into a neighbouring byte.
+        const uint32_t lo = __builtin_amdgcn_perm(0x8882807fu, 0x7d7c7a74u, q & 0x07070707u);
+        return (int) ((lo + ((q >> 1) & 0x04040404u)) ^ 0x80808080u);
+    }
+    const uint32_t table[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};
+    return tab16(q & 0x0F0F0F0Fu, table);
+}
+template <bool Packed> struct Nv4Fast {
     static constexpr bool ok = true;
     static constexpr int lds_words = 256;
     static __device__ void init(uint32_t * lds) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) lds[i] = __float_as_uint(ggml_cuda_ue4m3_to_fp32((uint8_t) i));
     }
     template <int BO> static __device__ __forceinline__ float block(const uint32_t * w, const CAS int * yq, const uint32_t * lds) {
-        const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // kvalues_fp4
         float s = 0.0f;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -275,10 +283,10 @@ template <> struct Fast<GGML_TYPE_NVFP4> {
             for (int i = 0; i < 2; ++i) {
                 const int is = 2 * h + i, ib = is >> 1, i8 = (is & 1) * 4;
                 const uint32_t q0 = rd32(BO + 4 + 8 * is), q1 = rd32(BO + 8 + 8 * is);
-                int sumi = __builtin_amdgcn_sdot4(tab16(q0 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 0), 0, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q0 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 2), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16(q1 & 0x0F0F0F0Fu, t), YQ(ib, i8 + 1), sumi, false);
-                sumi = __builtin_amdgcn_sdot4(tab16((q1 >> 4) & 0x0F0F0F0Fu, t), YQ(ib, i8 + 3), sumi, false);
+                int sumi = __builtin_amdgcn_sdot4(decode_nv4<Packed>(q0), YQ(ib, i8 + 0), 0, false);
+                sumi = __builtin_amdgcn_sdot4(decode_nv4<Packed>((q0 >> 4)), YQ(ib, i8 + 2), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(decode_nv4<Packed>(q1), YQ(ib, i8 + 1), sumi, false);
+                sumi = __builtin_amdgcn_sdot4(decode_nv4<Packed>((q1 >> 4)), YQ(ib, i8 + 3), sumi, false);
                 const float d = __uint_as_float(lds[rd8(BO + is)]) * YD(ib);
                 c += d * (float) sumi;
             }
@@ -287,6 +295,8 @@ template <> struct Fast<GGML_TYPE_NVFP4> {
         return s;
     }
 };
+template <> struct Fast<GGML_TYPE_NVFP4> : Nv4Fast<false> {};
+template <> struct Fast<NV4_PACK> : Nv4Fast<true> {};
 
 // ---- multi-column bodies (ruby, MTP verify): each 4-weight group is decoded once (grid lookup, signs) and dotted
 // against all NT columns. Per column the integer sums and the float order (s += d * dy * sumi over the 8 sub-blocks,
@@ -640,7 +650,7 @@ static __device__ __forceinline__ void mv_fast_body(const uint8_t * __restrict__
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    if constexpr (G9_FAST_PF && NT == 1 && (T == GGML_TYPE_Q8_0 || T == GGML_TYPE_NVFP4)) {
+    if constexpr (G9_FAST_PF && NT == 1 && (T == GGML_TYPE_Q8_0 || T == GGML_TYPE_NVFP4 || T == NV4_PACK)) {
         uint32_t wa[W], wb[W];
         int j = wg;
         if (j < nsb_full) load_words<W, 0, W>(base + (size_t) j * W * 256, lane, wa);

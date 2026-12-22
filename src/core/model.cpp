@@ -5,7 +5,28 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <chrono>
 namespace g9 {
+void Weights::recode_experts(hipStream_t s) {
+    const auto start = std::chrono::steady_clock::now();
+    size_t bytes = 0;
+    int n = 0;
+    for (auto & entry : mats_) {
+        const auto & name = entry.first;
+        auto & w = entry.second;
+        if (name.find(".ffn_gate_up_exps.weight") == std::string::npos &&
+            name.find(".ffn_down_exps.weight") == std::string::npos) continue;
+        if (recode_expert(w, s)) {
+            G9_CK(hipGetLastError());
+            bytes += w.L.bytes;
+            ++n;
+        }
+    }
+    G9_CK(hipStreamSynchronize(s));
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    fprintf(stderr, "inkling nv4: %d matrices %zu bytes %.3f ms\n", n, bytes, 1e3 * elapsed.count());
+}
+
 
 static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
