@@ -2664,7 +2664,24 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const bool fq = fz || (bat_ && bquad);
     const bool qf = fq && quad && quadf && fp32_multi && E >= 1024;
     bool fdone = false;
-    if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
+    // Eight is wide enough to cost occupancy in the dense projections.
+    // Keep FP32 jobs separate here so the writer tile can vary independently.
+    static const int tile = getenv("G9_INK_QUAD_TILE") ? atoi(getenv("G9_INK_QUAD_TILE")) : 0;
+    auto tiled = [&]() {
+        if (!bat_ || T != 8 || !quad || (tile != 4 && tile != 8)) return false;
+        for (int start = 0; start < T; start += tile) {
+            const void *ys[4];
+            float *out[4];
+            for (int i = 0; i < 4; ++i) {
+                ys[i] = static_cast<const char *>(qY[i]) + start * (qr / T);
+                out[i] = qO[i] + start * qW[i]->L.N;
+            }
+            if (!mv_q8_quad(qW, ys, out, st_, nullptr, tile)) return false;
+        }
+        return true;
+    };
+    if (tiled()) { /* mvd runs below */ }
+    else if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
     else {
         if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
             mvq(M(p + "attn_q.weight"), xq, qq, q);
