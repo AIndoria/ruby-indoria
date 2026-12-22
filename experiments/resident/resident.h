@@ -124,6 +124,29 @@ public:
         slots[slot]=e;
         return e->h;
     }
+    // Grow in place. The caller must append the new page IDs to the device
+    // table and signal completion before issuing any further operations.
+    // A busy or over-budget request does not change the original grant.
+    Fence grow(Handle h, unsigned bound) {
+        auto e=find(h);
+        if (!e || e->busy || e->readers || bound<=e->limit || bound>capacity) return 0;
+        const size_t n=(bound-1)/Layout::rows+1, add=n-e->owners.size();
+        if (add>pages.size()) return 0;
+        std::vector<std::shared_ptr<Index>> extra;
+        extra.reserve(add);
+        for (size_t i=0;i<add;++i) extra.push_back(std::make_shared<Index>(pages));
+        e->table.reserve(n);
+        e->owners.reserve(n);
+        e->past.ids.reserve(bound);
+        // Complete every potentially throwing allocation before publication.
+        auto id=bind({},e);
+        for (auto &p:extra) {
+            e->table.push_back(p->i);
+            e->owners.push_back(std::move(p));
+        }
+        e->limit=bound;
+        return id;
+    }
     Fence read(Handle h){
         auto e=find(h);
         return e&&!e->busy ? bind(e,{}) : 0;

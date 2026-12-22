@@ -55,6 +55,7 @@ public:
     int n_ubatch() const { return T_; }
     int n_past() const { return n_past_; }
     // Invoke only with reserved physical states, while the Pool ticket is pinned.
+    void extend_pages(const resident::Pool::View &dst);
     void bind_pages(const resident::Pool::View & dest, const resident::Pool::View * src = nullptr);
     void reset();                                          // empty sequence: conv state zero, KV length 0
     std::vector<StateRegion> seq_regions(int n);          // full-attention rows in the selected slot (q8)

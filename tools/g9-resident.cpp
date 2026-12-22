@@ -102,6 +102,11 @@ int main(int argc,char **argv) try {
     require(gold,"supply a new path for solo or an existing reference");
     int meta[12]={independent[0].empty()?1:2,count,cut,config.ink.n_vocab_unpadded};
     std::copy(cap,cap+8,meta+4);
+    const bool growth=std::getenv("G9_RESIDENT_GROW") && number(std::getenv("G9_RESIDENT_GROW"))==1;
+    if(growth){
+        require(replacement>256,"growth needs a second page");
+        meta[0]+=2; // The synthetic crossing prompt differs from the ordinary control.
+    }
     int header[12];
     if(solo)require(fwrite(meta,sizeof meta,1,gold)==1,"header write");
     else require(fread(header,sizeof header,1,gold)==1&&!memcmp(header,meta,sizeof meta),"wrong reference geometry");
@@ -161,6 +166,13 @@ int main(int argc,char **argv) try {
         auto ids=tx.tokenize(replacement?"Name three desert birds.":tasks[s],replacement||prefix(s).empty(),false);
         require(!ids.empty(),"empty question");
         pending[s]=ids.back(); ids.pop_back();
+        if(replacement && growth){
+            // All three modes get the same input. The third decode must use
+            // the first page appended after prefill, even in a four-step run.
+            auto pad=tx.tokenize(" cache",false,false);
+            require(!ids.empty() && ids.size()<=254 && !pad.empty(),"unexpected crossing prompt");
+            ids.insert(ids.begin()+1,254-ids.size(),pad.front());
+        }
         feed(s,ids);
     };
     auto step=[&](int e,int r,const std::vector<int>& group){
@@ -201,7 +213,14 @@ int main(int argc,char **argv) try {
         for(int e=0;e<epochs;e++){
             if(e){
                 if(paged)require(pool.retire(jobs[0]),"retire failed");
-                open(0,replacement);question(0,true);
+                const bool dynamic=paged && growth;
+                open(0,dynamic?256:replacement);question(0,true);
+                if (dynamic) {
+                    const auto ticket=pool.grow(jobs[0],replacement);
+                    require(ticket,"extension refused");
+                    m.extend_pages(pool.destination(ticket));
+                    complete(ticket);
+                }
             }
             for(int r=0;r<rounds;r++){
                 // The other conversations arrive after all four have emitted a token.

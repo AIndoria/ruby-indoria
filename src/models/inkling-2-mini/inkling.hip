@@ -2080,6 +2080,24 @@ void Inkling::check_pages(int s, int pos, int count) const {
         throw std::runtime_error("invalid paged write or attempt to rewind into a shared prefix");
 }
 
+// Only a Pool::grow destination can extend this live writer. No reset,
+// private-state copy, history relocation or graph pointer change.
+void Inkling::extend_pages(const resident::Pool::View &dst) {
+    using L = resident::Layout;
+    if (!o_.full_pages || dst.state >= unsigned(S_) || page_limit_[dst.state] <= 0 ||
+        unsigned(page_limit_[dst.state]) >= dst.limit || dst.limit > unsigned(o_.n_ctx) ||
+        dst.committed != size_t(n_past_of(dst.state)) ||
+        dst.pages.size() != (dst.limit+L::rows-1)/L::rows ||
+        *std::max_element(dst.pages.begin(),dst.pages.end()) >= o_.full_pages)
+        throw std::runtime_error("invalid context extension");
+    const size_t begin=(page_limit_[dst.state]+L::rows-1)/L::rows;
+    auto *table=maps_.as<resident::Page>() + dst.state*(o_.n_ctx/L::rows);
+    if (dst.pages.size() > begin)
+        G9_CK(hipMemcpyAsync(table+begin,dst.pages.data()+begin,
+                             (dst.pages.size()-begin)*sizeof(resident::Page),hipMemcpyHostToDevice,st_));
+    page_limit_[dst.state]=dst.limit;
+}
+
 void Inkling::bind_pages(const resident::Pool::View & dst, const resident::Pool::View * src) {
     using L = resident::Layout;
     const auto n = dst.committed, common = n/L::rows;
