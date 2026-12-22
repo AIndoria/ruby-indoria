@@ -15,7 +15,7 @@ void Qwen35::q4_record_pool_positions(int pbase, int nt) {
 
 const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs) {
     if (nx < 1 || ny < 1) throw std::runtime_error("qwen4: image has no rows");
-    if (int64_t(nx) * ny > o_.n_ctx - n_past_) throw std::runtime_error("qwen4: context full");
+    if (int64_t(nx) * ny > n_ctx() - n_past_) throw std::runtime_error("qwen4: context full");
     const int n = nx * ny, E = c_.n_embd, HW = c_.hcw();
     const int capacity = std::max(1, pm_);
     const int chunks = (n + capacity - 1) / capacity;

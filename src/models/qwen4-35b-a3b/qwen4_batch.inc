@@ -48,7 +48,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     for (int b = 0; b < B; ++b) {
         if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen4: decode_batch: no such slot");
         for (int j = 0; j < b / vc_ * vc_; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen4: decode_batch: a slot twice");
-        if (st_np(slots[b]) + vc_ > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+        if (st_np(slots[b]) + vc_ > slot_ctx(slots[b])) throw std::runtime_error("qwen4: context full");
         if (st_np(slots[b]) + vc_ > lim && !qsa_dense_ && !qsa_on_)
             throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (G9_QSA_DENSE=1 runs dense)");
     }

@@ -83,7 +83,13 @@ struct ImgSpan {
     std::string id;               // the image file's SHA-256 (Vision), the span's full identity with at and its rows
     std::shared_ptr<const std::vector<float>> embd;
 };
+// Private one-card Qwen4 experiment. Request selection is a scheduling hint,
+// not authentication. Only expose this build to a trusted local client.
+static int second_ctx = 0;
+static int request_ctx(int large, bool personal) { return second_ctx && !personal ? second_ctx : large; }
+
 struct GenReq {
+    bool personal = false;
     SamplerParams sp;
     int max_tokens = 4096;
     int logprobs = -1;           // >= 0: record each generated token's log-probability and this many alternatives
@@ -371,14 +377,15 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path; o.second_ctx = second_ctx;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
         live_ = std::make_unique<LiveSlot[]>(n_slots);
         for (int s = 0; s < n_slots; ++s) {
-            live_[s].n_ctx.store(n_ctx, std::memory_order_relaxed);
+            S_[s].cap = m_->slot_ctx(s);
+            live_[s].n_ctx.store(S_[s].cap, std::memory_order_relaxed);
             live_[s].speculative.store(mtp_d_ > 0, std::memory_order_relaxed);
             live_[s].processing.store(false, std::memory_order_relaxed);
             live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
@@ -529,7 +536,8 @@ public:
 
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
-        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        const int cap = request_ctx(n_ctx_,r.personal);
+        if (T.size() + 8 > size_t(cap)) throw std::runtime_error("prompt longer than the context (" + std::to_string(cap) + ")");
         for (auto & im : r.imgs) if (im.seq) throw std::runtime_error("internal: sequential image rows on the M-RoPE engine");
         auto j = std::make_shared<Job>();
         j->T = T; j->r = r;
@@ -563,6 +571,7 @@ public:
 private:
     bool budget_ = false;
     struct Slot {
+        int cap = 0;
         std::vector<int32_t> cur;                 // the tokens the slot's state holds (its n_past)
         std::unique_ptr<CheckpointStore> ck;
         std::shared_ptr<Job> job;                 // the request it runs, or none
@@ -643,7 +652,7 @@ private:
         j.wrap = false; j.think_budget = 0;
         std::vector<int32_t> w = tx->tokenize("\n\n" + j.r.think_msg + "\n", false, false);
         for (int32_t t : tx->tokenize("</think>\n\n", false, true)) w.push_back(t);
-        if (S.max_new - o.n_gen - (int) w.size() < 1 || (int) (j.T.size() + j.ids.size() + w.size()) + 9 > n_ctx_) return false;
+        if (S.max_new - o.n_gen - (int) w.size() < 1 || (int) (j.T.size() + j.ids.size() + w.size()) + 9 > S.cap) return false;
         fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", s, j.n_think, S.max_new - o.n_gen - (int) w.size());
         j.n_prompt0 = o.n_prompt; j.n_reused0 = o.n_reused; j.t_prompt0 = o.t_prompt;
         j.t_gen0 = std::chrono::duration<double>(clk::now() - S.t1).count();
@@ -734,7 +743,7 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
-        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, n_ctx_ - N - 8);
+        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, S.cap - N - 8);
         if (j.gen0) out.n_prompt = j.n_prompt0;
         else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
             // Reserve half of short replies for closing and answering. Leave tiny caps alone.
@@ -955,7 +964,7 @@ private:
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
         Slot & S = S_[s];
-        if (!S.in_sw && m_->has_dflash() && (int) S.cur.size() + 10 < n_ctx_ && m_->dfl_ready(s)) {   // DraftSwitch picks the drafter
+        if (!S.in_sw && m_->has_dflash() && (int) S.cur.size() + 10 < S.cap && m_->dfl_ready(s)) {   // DraftSwitch picks the drafter
             struct R { bool & b; ~R() { b = false; } } r{S.in_sw};
             S.in_sw = true;
             const auto t0 = clk::now();
@@ -970,7 +979,7 @@ private:
         m.use_slot(s);
         static const int LKMAX = getenv("G9_LOOKUP_MAX") ? std::min(Qwen35::NMAX - 1, atoi(getenv("G9_LOOKUP_MAX"))) : 4;
         const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
-        if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
+        if (m.n_past() + Dmax + 1 >= S.cap) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
         std::vector<float> vs(NM);
         // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
@@ -986,7 +995,7 @@ private:
             const int nh = (int) S.cur.size() + 1;
             int lc = 0;
             const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
+            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < S.cap) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
@@ -1023,13 +1032,13 @@ private:
         const auto lt0 = clk::now();
         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
             const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
-            if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
+            if (len > 0 && lc > 0 && m.n_past() + lc + 1 < S.cap) lb = LookupCtl::bucket(len);
             if (dense) {
                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
                 if (lb >= 0) S.copy.match(nd.data(), lc, nh);
             }
         }
-        if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
+        if (ng > 0 && m.n_past() + ng + 1 >= S.cap) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
@@ -1172,7 +1181,7 @@ private:
     // slot when either has two (the other's third column is a filler that is never accepted)
     bool can_pair(const std::vector<int> & act, const std::vector<int> & mt) {
         if (act.size() != 2 || mt.size() != 2 || !m_->can_verify_batch(2, 2)) return false;
-        for (int s : act) if ((int) S_[s].cur.size() + 4 >= n_ctx_) return false;
+        for (int s : act) if ((int) S_[s].cur.size() + 4 >= S_[s].cap) return false;
         return true;
     }
     void mtp_pair(const std::vector<int> & sl) {
@@ -1318,7 +1327,7 @@ private:
         for (int s : active) {
             const auto &S = S_[s];
             if (S.job->r.sp.penalties() || S.job->r.grammar || !S.job->r.imgs.empty() || S.keep_pairs || !S.ctl.mtp_first() ||
-                S.pt.empty() || S.cur.size()+1+VerifyBatch::max_drafts >= (size_t)n_ctx_) return false;
+                S.pt.empty() || S.cur.size()+1+VerifyBatch::max_drafts >= (size_t)S.cap) return false;
         }
         return true;
     }
@@ -1405,7 +1414,7 @@ private:
                 S.pt.push_back(nt[b]);
                 S.ctl.tok(nt[b]);
             } else { S.bl_ok = false; S.pt.clear(); S.in_model = false; }
-            if (emit(S, nt[b], rows + (size_t) b * V) && (int) S.cur.size() + 1 >= n_ctx_) { S.job->out.finish = "length"; S.done = true; }
+            if (emit(S, nt[b], rows + (size_t) b * V) && (int) S.cur.size() + 1 >= S.cap) { S.job->out.finish = "length"; S.done = true; }
         }
     }
 
@@ -1613,6 +1622,14 @@ private:
     void admit() {
         std::lock_guard<std::mutex> lk(qm_);
         while (!q_.empty()) {
+            if (second_ctx) {
+                // FIFO within each lane. Do not block a free lane behind a busy one.
+                auto ready = std::find_if(q_.begin(),q_.end(),[&](const auto &j) {
+                    return j->gone() || !S_[j->r.personal ? 0 : 1].job;
+                });
+                if (ready == q_.end()) break;
+                std::rotate(q_.begin(),ready,ready+1);
+            }
             if (q_.front()->gone()) {   // its client left while it waited: it takes no slot from a chat
                 q_.front()->out.finish = "cancelled";
                 fprintf(stderr, "g9-server: a waiting request was dropped: its client has left\n");
@@ -1623,6 +1640,7 @@ private:
             int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
             for (int s = 0; s < (int) S_.size(); ++s) {
+                if (second_ctx && s != (q_.front()->r.personal ? 0 : 1)) continue;
                 if (S_[s].job) continue;
                 size_t L = 0;   // the tokens s would really reuse: its live state, else its longest checkpoint. A new chat that
                 const auto & c = S_[s].cur;   // shares only a system prompt reuses nothing anywhere: the least recently used slot
@@ -1764,7 +1782,7 @@ private:
             fprintf(stderr, "g9-server: prompts are read in turns with decode (a reader beside it needs %.1f GB of VRAM, %.1f GB free)\n", (need + spare + vision_vram) / 1e9, fr / 1e9);
             return;
         }
-        o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
+        o.share = m_.get(); o.reader = true; o.second_ctx = 0; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
         try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
@@ -3456,6 +3474,18 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        if (const char *small = getenv("G9_QWEN_SECOND_CTX")) {
+            char *end = nullptr;
+            const long n = strtol(small, &end, 10);
+            if (!*small || *end || n < 4096 || n >= n_ctx || n % 1024 || n_ctx % 1024 || !ctx_given ||
+                arch != Arch::QWEN35 || !mc.qwen.qwen4 || mc.qwen.idx_pool != 4 || n_ctx > mc.qwen.n_ctx_train ||
+                !kv_q8 || n_slots != 2 || !dflash_path.empty() || !mtp_file.empty() ||
+                getenv("G9_SPLIT") || getenv("G9_TSPLIT") || getenv("G9_RSPLIT") ||
+                (getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST"))) ||
+                (getenv("G9_FIT_QSA") && !atoi(getenv("G9_FIT_QSA"))))
+                throw std::runtime_error("G9_QWEN_SECOND_CTX needs aligned Qwen4 --ctx and smaller second context, --slots 2, --kv q8_0, one card");
+            second_ctx = int(n);
+        }
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::FLINT) {
@@ -3542,6 +3572,14 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
+                if (second_ctx) {
+                    if (cards.size() != 1) throw std::runtime_error("Qwen4 mixed contexts require one card");
+                    const auto plan = fit_qwen(ff, mc.qwen, mtp_d > 0, true, 2);
+                    const auto need = plan.need_pair(n_ctx, second_ctx);
+                    fprintf(stderr,"g9-server: personal %d, secondary %d, estimated %zu bytes, free %zu\n",n_ctx,second_ctx,need,plan.free);
+                    if (need > plan.free) throw std::runtime_error("Qwen4 context pair does not fit");
+                    continue;
+                }
                 n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }
@@ -3674,7 +3712,8 @@ int main(int argc, char ** argv) {
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
         if (inf <= 0) g_pf.clear();   // nothing in flight: no read is running, whatever an engine missed
         g_pf.text(s, eng.n_slots());   // ruby_prefill_*: one HELP / TYPE a metric, unlabelled + {slot="N"} samples
-        put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
+        put("ruby_ctx_tokens", "gauge", "Default context length.", request_ctx(n_ctx,false));
+        if (second_ctx) put("ruby_personal_ctx_tokens","gauge","Personal context length.",n_ctx);
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);
         size_t fr = 0, tot = 0;
@@ -3687,7 +3726,8 @@ int main(int argc, char ** argv) {
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         // OpenAI's fields, plus the ones the Anthropic SDK reads (type, display_name, created_at, has_more)
         json m = {{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"},
-                  {"type", "model"}, {"display_name", alias}, {"created_at", g9api::rfc3339_now()}, {"n_ctx", n_ctx}};
+                  {"type", "model"}, {"display_name", alias}, {"created_at", g9api::rfc3339_now()}, {"n_ctx", request_ctx(n_ctx,false)}};
+        if (second_ctx) m["g9_personal_ctx"] = n_ctx;
         json j = {{"object", "list"}, {"data", json::array({m})}, {"has_more", false}, {"first_id", alias}, {"last_id", alias}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
         rag.model_entries(j["data"]);
@@ -3709,6 +3749,7 @@ int main(int argc, char ** argv) {
             throw std::invalid_argument("presence_penalty and frequency_penalty must be between -2 and 2");
         if (body.contains("seed") && body["seed"].is_number_integer()) g.sp.seed = (uint32_t) body["seed"].get<int64_t>();
         g.max_tokens = body.value("max_completion_tokens", body.value("max_tokens", 8192));
+        if (second_ctx) g.personal = body.value("g9_personal", false);
         if (g.max_tokens < 1) throw std::invalid_argument("max_tokens must be at least 1");
         if (body.contains("stop")) {
             if (body["stop"].is_string()) g.stop.push_back(body["stop"].get<std::string>());
@@ -3985,25 +4026,26 @@ int main(int argc, char ** argv) {
     // "compact the chat" and do not retry. 2.1.2 found it in the engine: a 500 (streams: a 200, then an error event),
     // which agents retry as a server fault. 0: as 2.1.2. The engine's own limit: the prompt and 8 tokens.
     static const bool ctx_400 = !getenv("G9_CTX_400") || atoi(getenv("G9_CTX_400")) != 0;
+    auto limit = [&](const Prep & p) { return request_ctx(n_ctx,p.g.personal); };
     // G9_CTX_ROOM=N (default 0: off): with G9_CTX_400, a prompt that leaves fewer than N tokens for the reply (or fewer
     // than its max_tokens, when that is smaller) gets the same 400. Without it a prompt that still fits by a few hundred
     // tokens is taken and its reply is cut by the context: near the end of a long chat an agent gets turn after turn
     // cut inside the thinking (`length`, no answer) until its prompt no longer fits at all. With it the agent compacts
     // its chat at once. N is held to half the context.
     static const int ctx_room = getenv("G9_CTX_ROOM") ? std::max(0, atoi(getenv("G9_CTX_ROOM"))) : 0;
-    auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, (int) n_ctx / 2, (int) p.g.max_tokens})); };
-    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + reply_room(p) > (int) n_ctx; };
+    auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, limit(p) / 2, (int) p.g.max_tokens})); };
+    auto too_long = [&](const Prep & p) { return (ctx_400 || second_ctx) && p.toks.size() + reply_room(p) > size_t(limit(p)); };
     auto too_long_msg = [&](const Prep & p) {
         fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d and a reply needs %d of them (400)\n", p.toks.size(),
-                (int) n_ctx, reply_room(p));
-        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least " + std::to_string(reply_room(p)) +
+                limit(p), reply_room(p));
+        return "This model's maximum context length is " + std::to_string(limit(p)) + " tokens, and a reply needs at least " + std::to_string(reply_room(p)) +
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
     auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
         res.status = 400;
         res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
-                                        {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
+                                        {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", limit(p)}}}}.dump(),
                         "application/json");
     };
 
@@ -4263,7 +4305,7 @@ int main(int argc, char ** argv) {
         size_t fr = 0, tot = 0;
         m["expires_at"] = "2999-01-01T00:00:00Z";   // never unloaded
         m["size_vram"] = hipMemGetInfo(&fr, &tot) == hipSuccess ? (int64_t) (tot - fr) : model_bytes;
-        m["context_length"] = n_ctx;
+        m["context_length"] = request_ctx(n_ctx,false);
         res.set_content(json{{"models", json::array({m})}}.dump(), "application/json");
     });
     svr.Post("/api/show", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -4272,7 +4314,7 @@ int main(int argc, char ** argv) {
         json caps = json::array({"completion", "tools", "thinking"});
         if (vis) caps.push_back("vision");
         json j = {{"modelfile", ""}, {"parameters", ""}, {"template", ""}, {"details", ollama_details()},
-                  {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", n_ctx}}},
+                  {"model_info", {{"general.architecture", arch_name}, {arch_name + ".context_length", request_ctx(n_ctx,false)}}},
                   {"capabilities", caps}, {"modified_at", g9api::rfc3339_now()}};
         res.set_content(j.dump(), "application/json");
     });
@@ -4302,7 +4344,7 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
         if (too_long(p)) {
             too_long_msg(p);   // the log line
-            anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string((int) n_ctx - reply_room(p)) + " maximum");
+            anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string(limit(p) - reply_room(p)) + " maximum");
             return;
         }
         const std::string id = rand_id("msg_");
@@ -4369,7 +4411,7 @@ int main(int argc, char ** argv) {
             return true;
         });
     });
-    fprintf(stderr, "g9-server: %s on http://%s:%d (ctx %d a slot, %d slots, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, eng.n_slots(), mtp_d);
+    fprintf(stderr, "g9-server: %s on http://%s:%d (ctx up to %d, %d slots, mtp %d)\n", alias.c_str(), host.c_str(), port, n_ctx, eng.n_slots(), mtp_d);
     // httplib sets SO_REUSEPORT only (Linux): a restart could not bind over the last server's TIME_WAIT connections,
     // and two servers could share one port. SO_REUSEADDR: rebind after a restart, a live listener still blocks it.
     svr.set_socket_options([](auto s) { int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof one); });

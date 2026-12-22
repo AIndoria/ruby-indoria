@@ -403,7 +403,7 @@ struct HcCols { int & m; int v; HcCols(int & m_, int nv) : m(m_), v(m_) { m = nv
 const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4in) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
-    if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    if (n_past_ + 1 > n_ctx()) throw std::runtime_error("qwen4: context full");
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     go_far();
     q4_embed(embd, 1);
@@ -463,7 +463,7 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (n < 1 || n > NMAX) throw std::runtime_error("qwen4: forward_n 1..NMAX tokens");
-    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    if (n_past_ + n > n_ctx()) throw std::runtime_error("qwen4: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
     q4_embed(hrow_.data(), n);
@@ -485,7 +485,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     const QwenConfig & c = c_;
     const int E = c.n_embd, V = c.n_vocab, HW = c.hcw();
     if (n < 1) throw std::runtime_error("qwen4: prefill of no tokens");
-    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
+    if (n_past_ + n > n_ctx()) throw std::runtime_error("qwen4: context full");
     auto pairs = [&](const float * hrows, int k, const int32_t * tk, int p0) {   // MTP pairs (h_{j-1}, x_j), h rows HW wide
         G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
         if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hrows, (size_t) (k - 1) * HW * 4, hipMemcpyDeviceToDevice, st_));
@@ -557,6 +557,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (!mtp_on_) throw std::runtime_error("qwen4: no MTP head loaded");
     if (n < 1 || n > std::max(NMAX, pm_)) throw std::runtime_error("qwen4: mtp 1..NMAX (prefill: chunk) pairs");
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;
+    if ((o_.second_ctx || lent_ctx_) && (pos0 < 0 || pos0 > n_ctx() - n)) throw std::runtime_error("qwen4: MTP outside context");
     if (pos0 + n > lim && !qsa_dense_ && !qsa_on_) throw std::runtime_error("qwen4: MTP past the dense-exact range (QSA phase 2)");
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     mtp_upload(embd, n);

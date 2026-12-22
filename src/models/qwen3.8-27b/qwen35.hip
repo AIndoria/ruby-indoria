@@ -2328,6 +2328,7 @@ void Qwen35::set_pos_off(int o) {
 }
 
 void Qwen35::set_n_past(int n) {
+    if ((o_.second_ctx || lent_ctx_) && (n < 0 || n > n_ctx())) throw std::runtime_error("qwen4: invalid slot position");
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.set_n_past(n); }); return; }
     n_past_ = n; last_n_ = 0;
     if (kvh_) kvh_rewind(n);
@@ -2554,7 +2555,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
-    const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
+    const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);
+    if (o.second_ctx && (!c.qwen4 || c.idx_pool != 4 || !o.kv_q8 || o.reader ||
+        o.n_slots != 2 || o.second_ctx < 4096 || o.second_ctx >= o.n_ctx ||
+        o.second_ctx % 1024 || o.n_ctx % 1024 || o.kv_host || qsa_kv_host_env() ||
+        split_ || ts_ || rs_ || comm_ || !o.dflash_path.empty()))
+        throw std::runtime_error("qwen4: asymmetric contexts require two aligned device q8 slots on one card");
+   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
         mf_ = std::make_unique<GGUFFile>();
@@ -2706,18 +2713,23 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     park_.resize(std::max(1, o.n_slots));
     for (size_t s = 1; s < park_.size(); ++s) {   // the other slots: the same state buffers, zeroed
         SlotState & S = park_[s];
-        auto same = [&](const std::vector<DevBuf> & a, std::vector<DevBuf> & b) {   // per layer: on the layer's card
+        auto same = [&](const std::vector<DevBuf> & a, std::vector<DevBuf> & b, size_t bytes = 0) {   // per layer: on the layer's card
             b.resize(a.size());
             for (size_t i = 0; i < a.size(); ++i)
-                if (a[i].n) { DevScope ds(split_ ? owner((int) i) : -1); b[i].alloc(a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
+                if (a[i].n) { DevScope ds(split_ ? owner((int) i) : -1); b[i].alloc(bytes ? bytes : a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
         };
-        same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(ssm_, S.ssm); same(conv_, S.conv);
+        // The indexer scratch and score pitch still serve the largest context.
+        // Only KV and raw/pooled key buffers are per-slot row allocations.
+        const size_t rows = o.second_ctx;
+        const size_t kv = rows * c.n_head_kv * kv_rb_;
+        same(kv_k_, S.kv_k, kv); same(kv_v_, S.kv_v, kv); same(ssm_, S.ssm); same(conv_, S.conv);
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
         if (c.qwen4) {   // per-sequence PLE history and indexer cache (images: pool_pos is allocated on the slot's first image)
             if (pconv_.n) { DevScope ds(split_ ? owner(c.ple_layer) : -1); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
             S.pcp = 0;
             S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
-            same(ik_, S.ik); same(ip_, S.ip);
+            same(ik_, S.ik, rows * c.idx_dim * 2);
+            same(ip_, S.ip, rows ? (rows / c.idx_pool + 1) * c.idx_dim * 2 : 0);
         }
         if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
         if (split_) {   // each card's layers in its own table, with that card's scratch
@@ -2836,6 +2848,7 @@ void Qwen35::lend(int s, Qwen35 & r) {
     SlotState & S = park_[s];
     std::swap(S.cl, r.cl_);     // the commit table names an instance's forward_n buffers: r keeps its own
     r.swap_state(S);
+    r.lent_ctx_ = o_.second_ctx ? slot_ctx(s) : 0;
     r.build_commit_table(r.ssm_, r.conv_, r.cl_);
     r.kstep_ = kstep_; r.last_n_ = 0; r.q8_src_ = nullptr;
 }
@@ -2844,6 +2857,7 @@ void Qwen35::take_back(int s, Qwen35 & r) {
     SlotState & S = park_[s];
     std::swap(S.cl, r.cl_);
     r.swap_state(S);
+    r.lent_ctx_ = 0;
     kstep_ = std::max(kstep_, r.kstep_);   // the lent slot's block stamps stay in the past
 }
 
@@ -3130,6 +3144,7 @@ static bool attn2_on() {
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
+    if (pbase + nt > n_ctx()) throw std::runtime_error("qwen35: context full");
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
         !o_.reader && !split_ && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
         c.n_head == 16 && c.n_head_kv == 2 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
@@ -3146,7 +3161,6 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     else
         mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
             xn_.as<float>(), E, nt);
-    if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && !r8 && q4_attn(il, pos4, nt, pbase, false)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
     uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
     uint8_t * vc = (uint8_t *) kv_v_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
@@ -3696,7 +3710,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     if (c.qwen4) return q4_prefill(toks, n, mtp_pairs, all_logits);
     if (pm_ <= 0) throw std::runtime_error("qwen35: prefill chunk 0 (GEMM prefill off)");
     if (n < 1) throw std::runtime_error("qwen35: prefill of no tokens");
-    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (n_past_ + n > n_ctx()) throw std::runtime_error("qwen35: context full");
     const bool tied = f_.find("output.weight") == nullptr;
     if (!all_logits && n < pf_min_) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
         for (int s = 0; s < n;) {
@@ -3776,7 +3790,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     const int E = c.n_embd, n = nx * ny;
     if (c.qwen4) return q4_prefill_image(embd, nx, ny, mtp_pairs);
     if (n < 1) throw std::runtime_error("qwen35: image of no rows");
-    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (n_past_ + n > n_ctx()) throw std::runtime_error("qwen35: context full");
     const int p = n_past_ + pos_off_;
     std::vector<int> pos((size_t) 4 * n);
     for (int i = 0; i < n; ++i) { pos[4 * i] = p; pos[4 * i + 1] = p + i / nx; pos[4 * i + 2] = p + i % nx; pos[4 * i + 3] = 0; }
@@ -3860,7 +3874,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     if (ts_fan()) return ts_run([=](Qwen35 & r) { return r.decode(token, embd, pos4in); });
     if (c_.qwen4) return q4_decode(token, embd, pos4in);
     // Refuse before GDN layers advance recurrent state.
-    if (n_past_ >= o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (n_past_ >= n_ctx()) throw std::runtime_error("qwen35: context full");
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
@@ -3899,7 +3913,7 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     for (int b = 0; b < B; ++b) {
         if (slots[b] < 0 || slots[b] >= (int) park_.size()) throw std::runtime_error("qwen35: decode_batch: no such slot");
         for (int j = 0; j < b; ++j) if (slots[j] == slots[b]) throw std::runtime_error("qwen35: decode_batch: a slot twice");
-        if (st_np(slots[b]) + 1 > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+        if (st_np(slots[b]) + 1 > slot_ctx(slots[b])) throw std::runtime_error("qwen35: context full");
     }
     for (int b = 0; b < B; ++b) embed_row(f_, *emb_, toks[b], hrow_.data() + (size_t) b * E);
     go_far();   // layer split: the first layers' card (no-op on one card)
@@ -3988,7 +4002,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
     if (n < 1 || n > NMAX) throw std::runtime_error("qwen35: forward_n 1..NMAX tokens");
-    if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
+    if (n_past_ + n > n_ctx()) throw std::runtime_error("qwen35: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
     G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
@@ -4015,7 +4029,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
 
 void Qwen35::bench_depth(int n) {
     if (ts_fan()) { ts_run([=](Qwen35 & r) { r.bench_depth(n); }); return; }
-    if (n >= o_.n_ctx) throw std::runtime_error("qwen35: depth >= ctx");
+    if (n >= n_ctx()) throw std::runtime_error("qwen35: depth >= ctx");
     zero_state(kv_k_);
     zero_state(kv_v_);
     if (idx_on_) qsa_bench_depth(n);
@@ -4040,7 +4054,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
 // layer split: each layer's rows on its own card, copied on that card's stream (as state_regions)
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || ts_ || q4_pool_pos_.p || n < 0 || n > n_ctx()) return r;
     auto sv = [&](size_t il) -> hipStream_t { return split_ && (int) il < split_ ? far_st() : nullptr; };
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)

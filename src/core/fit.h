@@ -17,6 +17,10 @@ struct FitPlan {
     size_t free = 0, total = 0;
     bool ink = false;          // Inkling: no MTP head, no q8_0 KV, one sequence (the hints change)
     size_t need(int n_ctx, int n_slots) const;
+    // The shared score scratch must still cover the larger grant.
+    size_t need_pair(int large, int small) const {
+        return need(large, 1) + per_slot + size_t(small) * per_token;
+    }
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
 

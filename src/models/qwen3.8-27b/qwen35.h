@@ -35,6 +35,7 @@ struct QwenOptions {
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
     const class Qwen35 * share = nullptr;   // another Qwen35 of the same file on the same card: its weights, no second copy
     bool reader = false;    // with share: prefills slots lent to it (lend); no KV cache or host rows of its own
+    int second_ctx = 0;     // opt-in smaller device history for Qwen4 slot 1
     std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
 };
 
@@ -52,7 +53,11 @@ public:
 
     const QwenConfig & cfg() const { return c_; }
     int n_vocab() const { return c_.n_vocab; }
-    int n_ctx() const { return o_.n_ctx; }
+    int slot_ctx(int s) const {
+        if (lent_ctx_) return lent_ctx_;
+        return s == 1 && o_.second_ctx ? o_.second_ctx : o_.n_ctx;
+    }
+    int n_ctx() const { return slot_ctx(slot_); }
     int n_past() const { return n_past_; }
     // RoPE position of KV row i is i + pos_off() for text. An image of n embedding rows on an nx x ny grid advances
     // the position by max(nx, ny), not n (llama.cpp mtmd M-RoPE), so pos_off() <= 0 after images. Per slot.
@@ -358,6 +363,7 @@ private:
         SlotState(); SlotState(SlotState &&) noexcept; ~SlotState();   // DflState is complete in qwen35.hip only
     };
     std::vector<SlotState> park_;          // n_slots entries; park_[slot_] is empty while slot_ is current
+    int lent_ctx_ = 0;   // only set on a reader while it borrows a slot
     int slot_ = 0;
     void swap_state(SlotState & S);        // the current sequence's state <-> S
     size_t scratch_b_ = 0;

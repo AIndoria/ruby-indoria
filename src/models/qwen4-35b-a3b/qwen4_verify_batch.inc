@@ -75,7 +75,7 @@ void Qwen35::forward_verify(const VerifyBatch &batch) {
         throw std::logic_error("invalid verify transaction");
     for (int i = 0; i < batch.count; ++i) {
         const auto &lane = batch.lanes[i];
-        if ((size_t)lane.slot >= verify_banks_.size() || st_np(lane.slot) + lane.width > o_.n_ctx)
+        if ((size_t)lane.slot >= verify_banks_.size() || st_np(lane.slot) + lane.width > slot_ctx(lane.slot))
             throw std::invalid_argument("invalid verify lane");
     }
     const int original = slot_, rows = batch.rows, E = c_.n_embd, HW = h_width();
