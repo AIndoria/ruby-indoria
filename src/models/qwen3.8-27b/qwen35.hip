@@ -2556,6 +2556,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
     if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);
+    if(o.row_pool && (!o.second_ctx || o.n_ctx<8192 || o.n_ctx>c.n_ctx_train || !o.load_mtp ||
+        !o.mtp_path.empty() || !c.has_mtp || o.share))throw std::runtime_error("pool: need two slots and internal MTP");
     if (o.second_ctx && (!c.qwen4 || c.idx_pool != 4 || !o.kv_q8 || o.reader ||
         o.n_slots != 2 || o.second_ctx < 4096 || o.second_ctx >= o.n_ctx ||
         o.second_ctx % 1024 || o.n_ctx % 1024 || o.kv_host || qsa_kv_host_env() ||
@@ -2722,20 +2724,27 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         // Only KV and raw/pooled key buffers are per-slot row allocations.
         const size_t rows = o.second_ctx;
         const size_t kv = rows * c.n_head_kv * kv_rb_;
-        same(kv_k_, S.kv_k, kv); same(kv_v_, S.kv_v, kv); same(ssm_, S.ssm); same(conv_, S.conv);
+        if (!o.row_pool) { same(kv_k_, S.kv_k, kv); same(kv_v_, S.kv_v, kv); }
+        same(ssm_, S.ssm); same(conv_, S.conv);
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
         if (c.qwen4) {   // per-sequence PLE history and indexer cache (images: pool_pos is allocated on the slot's first image)
             if (pconv_.n) { DevScope ds(split_ ? owner(c.ple_layer) : -1); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
             S.pcp = 0;
             S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
-            same(ik_, S.ik, rows * c.idx_dim * 2);
-            same(ip_, S.ip, rows ? (rows / c.idx_pool + 1) * c.idx_dim * 2 : 0);
+            if (!o.row_pool) {
+                same(ik_, S.ik, rows * c.idx_dim * 2);
+                same(ip_, S.ip, rows ? (rows / c.idx_pool + 1) * c.idx_dim * 2 : 0);
+            }
         }
         if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
         if (split_) {   // each card's layers in its own table, with that card's scratch
             build_commit_table(S.ssm, S.conv, S.cl, split_, c.n_layer);
             go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
         } else build_commit_table(S.ssm, S.conv, S.cl);
+    }
+    if (o.row_pool) {
+        if(!idx_on_ || !qsa_on_ || kvh_)throw std::runtime_error("pool needs device QSA");
+        pool_bind(o.n_ctx-o.second_ctx);
     }
     if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
@@ -2844,6 +2853,7 @@ void Qwen35::swap_state(SlotState & S) {
 }
 
 void Qwen35::lend(int s, Qwen35 & r) {
+    if(o_.row_pool) throw std::logic_error("a lent reader cannot move its KV");
     if (s == slot_ || s < 0 || s >= (int) park_.size() || last_n_ || split_ || ts_ || comm_ || !r.o_.reader) throw std::runtime_error("qwen35: lend");
     SlotState & S = park_[s];
     std::swap(S.cl, r.cl_);     // the commit table names an instance's forward_n buffers: r keeps its own
@@ -4025,6 +4035,75 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     const bool tied = f_.find("output.weight") == nullptr;
     mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
+}
+
+// Single-owner lab interface. Only call at a committed step boundary, with no
+// live verifier, lent reader, pending sequence export or asynchronous client.
+void Qwen35::pool_bind(int split) {
+    if (slot_!=0) throw std::logic_error("pool must be bound from slot zero");
+    auto &s = park_[1];
+    auto views = [&](std::vector<DevBuf> &storage, std::vector<DevBuf> &a, std::vector<DevBuf> &b,
+                     size_t unit, size_t guard) {
+        if (storage.empty()) {
+            storage=std::move(a);
+            a.resize(storage.size());
+            b.resize(storage.size());
+        }
+        for(size_t i=0;i<storage.size();++i)if(storage[i].p) {
+            size_t cut=size_t(split)*unit+guard;
+            a[i].bind(storage[i],0,cut);
+            b[i].bind(storage[i],cut,storage[i].n-cut);
+        }
+    };
+    const size_t row=c_.n_head_kv*kv_rb_, raw=c_.idx_dim*2;
+    views(pool_k_,kv_k_,s.kv_k,row,0);
+    views(pool_v_,kv_v_,s.kv_v,row,0);
+    views(pool_raw_,ik_,s.ik,raw,0);
+    views(pool_key_,ip_,s.ip,raw/c_.idx_pool,raw);
+    split_at_=split;
+}
+
+// The reservation includes outstanding reasoning, reply, verify and retained
+// checkpoint rows. Decline conflict before touching either slot. A live low
+// slot never moves. Move only committed rows on the high side of the seam.
+bool Qwen35::reserve_rows(int want0, int want1, size_t &moved) {
+    moved=0;
+    if(!o_.row_pool || want0<0 || want1<0 || want0>o_.n_ctx || want1>o_.n_ctx) return false;
+    int a=std::max(st_np(0),want0), b=std::max(st_np(1),want1);
+    constexpr int grain=1024;
+    int low=(a+grain-1)/grain*grain, high=o_.n_ctx-(b+grain-1)/grain*grain;
+    if(low>high)return false;
+    const int next=std::clamp(split_at_,low,high);
+    if(next==split_at_)return true;
+    const int saved=slot_;
+    G9_CK(hipDeviceSynchronize());
+    use_slot(0);
+    const size_t n=st_np(1);
+    auto slide=[&](std::vector<DevBuf> &storage, size_t unit, size_t guard, size_t rows) {
+        const size_t from=size_t(split_at_)*unit+guard, to=size_t(next)*unit+guard;
+        const size_t delta=from>to?from-to:to-from;
+        for(auto &slab:storage)if(slab.p) {
+            auto *ptr=slab.as<uint8_t>();
+            // hipMemcpy is not memmove. Copy disjoint pieces, high to low
+            // for a right shift and low to high for a left shift.
+            for(size_t done=0, bytes=rows*unit; done<bytes;) {
+                const size_t take=std::min(delta,bytes-done);
+                const size_t off=to>from?bytes-done-take:done;
+                G9_CK(hipMemcpyAsync(ptr+to+off,ptr+from+off,take,hipMemcpyDeviceToDevice,st_));
+                done+=take;
+                moved+=take;
+            }
+        }
+    };
+    size_t row=c_.n_head_kv*kv_rb_, raw=c_.idx_dim*2;
+    slide(pool_k_,row,0,n);
+    slide(pool_v_,row,0,n);
+    slide(pool_raw_,raw,0,n);
+    slide(pool_key_,raw/c_.idx_pool,raw,n/c_.idx_pool*c_.idx_pool);
+    G9_CK(hipStreamSynchronize(st_));
+    pool_bind(next);
+    use_slot(saved);
+    return true;
 }
 
 void Qwen35::bench_depth(int n) {

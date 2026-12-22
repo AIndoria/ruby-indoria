@@ -44,19 +44,29 @@ namespace g9 {
 struct DevBuf {
     void * p = nullptr;
     size_t n = 0;
+    bool view = false;
+    // A non-owning slice. Caller holds the slab until all views and GPU uses end.
+    void bind(DevBuf & slab, size_t offset, size_t length) {
+        if (&slab==this || slab.view || !slab.p || offset>slab.n || length>slab.n-offset)
+            throw std::logic_error("invalid device slice");
+        release();
+        p = length ? static_cast<char *>(slab.p)+offset : nullptr;
+        n = length;
+        view = true;
+    }
     DevBuf() = default;
     explicit DevBuf(size_t bytes) { alloc(bytes); }
     ~DevBuf() { release(); }
     DevBuf(const DevBuf &) = delete;
     DevBuf & operator=(const DevBuf &) = delete;
-    DevBuf(DevBuf && o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
-    DevBuf & operator=(DevBuf && o) noexcept { release(); p = o.p; n = o.n; o.p = nullptr; o.n = 0; return *this; }
+    DevBuf(DevBuf && o) noexcept : p(o.p), n(o.n), view(o.view) { o.view = false; o.p = nullptr; o.n = 0; }
+    DevBuf & operator=(DevBuf && o) noexcept { release(); p = o.p; n = o.n; view = o.view; o.view = false; o.p = nullptr; o.n = 0; return *this; }
     void alloc(size_t bytes) {
         release();
         if (bytes) { hipError_t e = hipMalloc(&p, bytes); if (e == hipErrorOutOfMemory) out_of_vram(bytes); G9_CK(e); }
         n = bytes;
     }
-    void release() { if (p) (void) hipFree(p); p = nullptr; n = 0; }
+    void release() { if (p && !view) (void) hipFree(p); p = nullptr; n = 0; view = false; }
     template <class T> T * as() const { return (T *) p; }
 };
 

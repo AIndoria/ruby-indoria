@@ -35,6 +35,7 @@ struct QwenOptions {
     int n_slots = 1;        // independent sequences, each with its own KV cache, GDN / conv state and MTP h (use_slot)
     const class Qwen35 * share = nullptr;   // another Qwen35 of the same file on the same card: its weights, no second copy
     bool reader = false;    // with share: prefills slots lent to it (lend); no KV cache or host rows of its own
+    bool row_pool = false; // two-slot lab only, no reader or split
     int second_ctx = 0;     // opt-in smaller device history for Qwen4 slot 1
     std::string ple_path;   // qwen4exp: the GGUF holding per_layer_token_embd (default: G9_PLE, else the model's split siblings)
 };
@@ -53,7 +54,9 @@ public:
 
     const QwenConfig & cfg() const { return c_; }
     int n_vocab() const { return c_.n_vocab; }
+    bool reserve_rows(int want0,int want1,size_t &moved);
     int slot_ctx(int s) const {
+        if(o_.row_pool)return s==0?split_at_:o_.n_ctx-split_at_;
         if (lent_ctx_) return lent_ctx_;
         return s == 1 && o_.second_ctx ? o_.second_ctx : o_.n_ctx;
     }
@@ -297,6 +300,9 @@ private:
     void set_img_pos(const void * host, size_t bytes);   // upload a chunk's positions (both cards on a layer split)
 
     // per layer state
+    void pool_bind(int split);
+    int split_at_=0;
+    std::vector<DevBuf> pool_k_,pool_v_,pool_raw_,pool_key_;
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
     std::vector<DevBuf> ssm_, conv_;       // fp32 [v_heads][128][128], [conv_dim][kernel-1], recurrent layers
     // scratch

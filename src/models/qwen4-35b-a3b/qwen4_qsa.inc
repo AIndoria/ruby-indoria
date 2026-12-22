@@ -420,7 +420,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
         if (kv_k_[il].n) {
             DevScope ds(owner(il));
             ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
-            ip_[il].alloc((o.reader ? 1 : nblk) * DI * 2);
+            ip_[il].alloc((o.reader ? 1 : nblk + size_t(o.row_pool)) * DI * 2);
         }
     if (!qsa_on_) return;
     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)

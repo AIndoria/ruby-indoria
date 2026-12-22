@@ -92,6 +92,7 @@ g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
+g9_tool(g9-pool-lab g9text)
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()
 g9_tool(g9-resident g9text)
 g9_tool(g9-inkbatch-test g9text)   # Inkling slots: decode_batch vs solo decode, batch speed
