@@ -5,7 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 
-#include <chrono>
+#include "weight_upload.h"
 namespace g9 {
 void Weights::recode_experts(hipStream_t s) {
     const auto start = std::chrono::steady_clock::now();
@@ -85,9 +85,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
         items.push_back(it);
     }
     arena_.alloc(total);
-    void * host = nullptr;
-    G9_CK(hipHostMalloc(&host, stage));
-    uint8_t * h = (uint8_t *) host;
+    WeightUpload upload(stage);
     std::vector<uint8_t> cutbuf;
     for (auto & it : items) {
         const TensorInfo & t = it.sh;
@@ -112,6 +110,12 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             }
             src = cutbuf.data();
         }
+        uint8_t * d = arena_.as<uint8_t>() + it.off;
+        if (it.mat && !it.deq && upload.pack_groups(it.L,src,d)) {
+            mats_[t.name] = DevMat{it.L, d};
+            continue;
+        }
+        uint8_t * h = upload.prepare(it.bytes);
         if (it.mat) {
             if (it.deq) ggml_get_type_traits(t.type)->to_float(src, (float *) h, t.ne[0] * t.ne[1]);
             else v4_pack(it.L, src, h);
@@ -124,12 +128,11 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
                 tr->to_float(src, (float *) h, n);
             }
         }
-        uint8_t * d = arena_.as<uint8_t>() + it.off;
-        G9_CK(hipMemcpy(d, h, it.bytes, hipMemcpyHostToDevice));
+        upload.upload(d,h,it.bytes);
         if (it.mat) mats_[t.name] = DevMat{it.L, d};
         else vecs_[t.name] = (const float *) d;
     }
-    G9_CK(hipHostFree(host));
+    upload.finish();
     if (repacked) fprintf(stderr, "qwen4: G9_R11_PACK=1 active (%zu repacked bytes)\n", repacked);
     if (verbose) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
