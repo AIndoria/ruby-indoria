@@ -4207,6 +4207,15 @@ int main(int argc, char ** argv) {
                     return delta.empty() || send(chunk(delta, nullptr));
                 });
             } catch (const std::exception & e) {
+                // HTTP headers were committed before queue admission. Give stream
+                // clients the same typed, retryable conflict as a whole response.
+                if (elastic && std::string(e.what()) == pool_busy) {
+                    send(json{{"error", {{"message", pool_busy}, {"type", "context_pool_full"}, {"code", 409}}}});
+                    ka.write("data: [DONE]\n\n");
+                    ka.stop();
+                    sink.done();
+                    return true;
+                }
                 send(json{{"error", {{"message", e.what()}, {"type", "server_error"}, {"code", 500}}}}); ka.stop(); sink.done(); return false;
             }
             if (o.finish == "stop" && guard.unfinished_call()) {
