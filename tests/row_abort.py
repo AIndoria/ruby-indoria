@@ -30,6 +30,14 @@ def check(port):
     if "--warm" in sys.argv:
         for task in ("Say hello", "Count to five", "Name three colours"):
             call(route, prompt(task, False), timeout=60)
+        # Populate two more slots with distinct rendered prefixes before the image.
+        system = prompt("Say hello.", False)
+        system["messages"].insert(0, {"role": "system", "content": "Be concise."})
+        call(route, system, timeout=60)
+        tool = prompt("Call the time function.", False)
+        tool["tools"] = [dict(type="function", function=dict(name="time",
+                           parameters={"type": "object", "properties": {}}))]
+        call(route, tool, timeout=60)
         if "--vision" in sys.argv:
             def chunk(kind, data):
                 return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -50,7 +58,7 @@ def check(port):
             active = [s for s in call("/slots") if s["is_processing"]
                       and 100 < s["n_prompt_tokens_processed"] < s["n_prompt_tokens"]]
             if active:
-                print("Disconnecting at", active[0]["n_prompt_tokens_processed"], "tokens", flush=True)
+                print("Disconnecting slot", active[0]["id"], "at", active[0]["n_prompt_tokens_processed"], "tokens", flush=True)
                 break
             time.sleep(0.05)
         else:
