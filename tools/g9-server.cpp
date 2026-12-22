@@ -3484,7 +3484,22 @@ int main(int argc, char ** argv) {
                 fit.per_slot += extra;
                 fprintf(stderr,"inkling: reader reserve %zu bytes per slot, %zu total\n",extra, extra*n_slots);
             }
-            n_ctx = fit_ctx(fit, n_ctx, ctx_given, n_slots, argv[1]);
+            if (const char *v=getenv("G9_INK_POOL_PAGES")) {
+                const int pages=atoi(v);
+                using L=resident::Layout;
+                if (!ctx_given || n_slots<2 || !kv_q8 || chat_resume_mb || n_ctx%L::rows ||
+                    pages<n_slots || size_t(pages)>size_t(n_slots)*n_ctx/L::rows ||
+                    fit.per_token*L::rows!=L::page_bytes)
+                    throw std::runtime_error("invalid Inkling page pool or context");
+                // Charge the backing slab once. Keep per-slot conv, SWA, reader
+                // and checkpoint charges. Logical length still sizes row tables.
+                fit.fixed+=size_t(pages)*L::page_bytes+size_t(n_slots)*(n_ctx/L::rows)*sizeof(resident::Page);
+                fit.per_token=0;
+                fit.per_token_all+=sizeof(float); // tau
+                if (fit.need(n_ctx,n_slots)>fit.free) throw std::runtime_error("Inkling pool exceeds free VRAM");
+                fprintf(stderr,"paged fit %d pages, %d states, logical cap %d, need %zu free %zu\n",
+                        pages,n_slots,n_ctx,fit.need(n_ctx,n_slots),fit.free);
+            } else n_ctx = fit_ctx(fit, n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
         if (mc.arch == Arch::QWEN35) {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model)
