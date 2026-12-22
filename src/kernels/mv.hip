@@ -1035,7 +1035,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
 
 // Groups of 3/4 can have irregular column distances. One destination per
 // original selection, in the same split-K order as the pair kernel.
-template<ggml_type T, int Count, bool PF>
+template<ggml_type T, int Count>
 static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t group, int code,
         const block_q8_1 * y, int pitch, int shift, float * out, int N, int full, int rem, int tail) {
     constexpr int BS=QT<T>::bs, G=g_of(BS), W=G*BS/4, BPQ=QT<T>::qk/QK8_1;
@@ -1062,21 +1062,10 @@ static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t g
             acc[k]=tmp[0];
         }
     };
-    uint32_t wa[W],wb[W];
-    if constexpr(PF) {
-        if(wave<full)load_words<W,0,W>(base+size_t(wave)*W*256,lane,wa);
-        for(int j=wave;j<full;j+=2*S) {
-            if(j+S<full)load_words<W,0,W>(base+size_t(j+S)*W*256,lane,wb);
-            consume(wa,j);
-            if(j+S>=full)break;
-            if(j+2*S<full)load_words<W,0,W>(base+size_t(j+2*S)*W*256,lane,wa);
-            consume(wb,j+S);
-        }
-    } else {
-        for(int j=wave;j<full;j+=S) {
-            load_words<W,0,W>(base+size_t(j)*W*256,lane,wa);
-            consume(wa,j);
-        }
+    uint32_t wa[W];
+    for(int j=wave;j<full;j+=S) {
+        load_words<W,0,W>(base+size_t(j)*W*256,lane,wa);
+        consume(wa,j);
     }
     if(rem && wave==full%S) {
         const auto * sb=base+size_t(full)*W*256;
@@ -1100,38 +1089,38 @@ static __device__ __forceinline__ void ink_columns(const uint8_t * mat, size_t g
     }
 }
 
-template<ggml_type T, int Max, bool PF>
+template<ggml_type T>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu((T == GGML_TYPE_NVFP4 || T == NV4_PACK) ? 6 : G9_FASTN_WPE)))
 k_ink_groups(const uint8_t * w,size_t bytes,const int * plan,const block_q8_1 * y,int pitch,int shift,
              float * out,int N,int full,int rem,int tail,size_t group) {
     const int a=blockIdx.z,code=plan[a];
     if(code<0)return;
     const auto * mat=w+size_t(code & 127)*bytes;
-    if constexpr(Max>=4)if(code>>21) {
-        ink_columns<T,4,PF>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
+    if(code>>21) {
+        ink_columns<T,4>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
         return;
     }
-    if constexpr(Max>=3)if(code>>14) {
-        ink_columns<T,3,PF>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
+    if(code>>14) {
+        ink_columns<T,3>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
         return;
     }
-    if(code>>7)ink_columns<T,2,PF>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
+    if(code>>7)ink_columns<T,2>(mat,group,code,y,pitch,shift,out,N,full,rem,tail);
     else mv_fast_body<T,1,0>(mat,y+(a>>shift)*pitch,0,out+a*N,0,N,full,rem,tail,group,0);
 }
 
-static int ink_group_limit() {
-    static const int limit=getenv("G9_INK_GROUP")?atoi(getenv("G9_INK_GROUP")):2;
-    return limit==3||limit==4?limit:2;
-}
-static bool ink_group_pf() {
-    static const bool pf=getenv("G9_INK_GROUP_PF")&&atoi(getenv("G9_INK_GROUP_PF"));
-    return pf;
+// The routing and projection launches must agree on the maximum group.
+// A three-way match is legal in the four-column kernel.
+static int ink_group_limit(int writers) {
+    static const int limit = getenv("G9_INK_GROUP") ? atoi(getenv("G9_INK_GROUP")) : 0;
+    if (limit == 2 || limit == 4) return limit;
+    return writers <= 2 ? 2 : 4;
 }
 
-// One wave intersects the seven bit planes of 128 expert IDs. Within
-// each matching set, pair adjacent selections in the original order.
-// Store [peer+1,expert] at leaders, zero peer at singles, -1 at followers.
-__global__ void k_ink_pairs(const int * ids, int n, int * plan, int limit) {
+// The eight picks from each writer occupy a contiguous range of lanes.
+// Intersect seven ballots to find lanes with equal 7-bit expert IDs.
+// Each leader records the expert and up to three 1-based lane numbers.
+// Followers do no work. Reduction still walks each writer's picks in order.
+__global__ void k_ink_plan(const int * ids, int n, int * plan, int limit) {
     const int i = threadIdx.x, id = i < n ? ids[i] : 0;
     uint64_t peers = __ballot(i < n);
 #pragma unroll
@@ -1155,8 +1144,8 @@ __global__ void k_ink_pairs(const int * ids, int n, int * plan, int limit) {
     plan[i]=code;
 }
 
-void ink_plan_pairs(const int * ids, int n, int * plan, hipStream_t s) {
-    k_ink_pairs<<<1, 64, 0, s>>>(ids, n, plan, ink_group_limit());
+void ink_plan_groups(const int * ids, int n, int * plan, hipStream_t s) {
+    k_ink_plan<<<1, 64, 0, s>>>(ids, n, plan, ink_group_limit(n/8));
 }
 
 // A block takes the same branch in all waves. The same split-K and
@@ -1179,26 +1168,18 @@ k_ink_mv_pairs(const uint8_t * __restrict__ w, size_t bytes, const int * plan,
                              dst,(b - a) * N,N,full,rem,tail,group,0);
 }
 
-bool ink_mv_pairs(const DevMat & W, const int * plan, int writers, bool gate,
+bool ink_mv_grouped(const DevMat & W, const int * plan, int writers, bool gate,
                   const void * y, float * out, hipStream_t s) {
     const auto & L = W.L;
     if (L.row || g_generic || writers < 2 || writers > 8) return false;
     const int S = ids_waves(L);
     auto launch = [&](auto tag) {
         const dim3 grid((unsigned)L.n_rg,1,(unsigned)writers*8);
-        auto wider=[&](auto n, auto pf) {
-            constexpr int C=decltype(n)::value;
-            k_ink_groups<decltype(tag)::value,C,decltype(pf)::value><<<grid,64*S,C*S*64*sizeof(float),s>>>(
+        if (ink_group_limit(writers)==4) {
+            k_ink_groups<decltype(tag)::value><<<grid,64*S,4*S*64*sizeof(float),s>>>(
                 W.d,L.mat_bytes,plan,(const block_q8_1 *)y,L.K/QK8,gate?3:0,out,
                 L.N,L.nsb_full,L.rem,L.W_tail,L.rg_bytes);
-        };
-        if (ink_group_limit()==4) {
-            if (ink_group_pf()) wider(std::integral_constant<int,4>{},std::true_type{});
-            else wider(std::integral_constant<int,4>{},std::false_type{});
-        } else if (ink_group_limit()==3) {
-            if (ink_group_pf()) wider(std::integral_constant<int,3>{},std::true_type{});
-            else wider(std::integral_constant<int,3>{},std::false_type{});
-        } else if (ink_group_pf()) wider(std::integral_constant<int,2>{},std::true_type{});
+        }
         else k_ink_mv_pairs<decltype(tag)::value><<<grid,64*S,2*S*64*sizeof(float),s>>>(
             W.d,L.mat_bytes,plan,(const block_q8_1 *)y,L.K/QK8,gate?3:0,out,
             L.N,L.nsb_full,L.rem,L.W_tail,L.rg_bytes);
