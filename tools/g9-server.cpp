@@ -2595,7 +2595,28 @@ public:
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8; o.n_slots = std::max(2, std::min(8, n_slots));
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
+        if (const char *v=getenv("G9_INK_POOL_PAGES")) {
+            const int pages=atoi(v);
+            if (!kv_q8 || chat_resume_mb || n_ctx%256 || pages<o.n_slots || pages>o.n_slots*(n_ctx/256))
+                throw std::runtime_error("page lab requires aligned device q8 slots without contiguous archive");
+            o.full_pages=pages;
+        }
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
+        if(o.full_pages) {
+            auto &m=*m_;
+            const unsigned reserve=std::min(n_ctx,m.n_ubatch()+176);
+            const unsigned initial=(reserve+255)/256;
+            if (initial*o.n_slots>o.full_pages) throw std::runtime_error("pool cannot warm slots");
+            tables_.resize(o.n_slots);
+            spare_.reserve(o.full_pages);
+            for(unsigned k=o.full_pages;k;k--)spare_.push_back(k-1);
+            for(unsigned i=0;i<tables_.size();i++){
+                auto &ids=tables_[i]; ids.reserve(n_ctx/256);
+                while(ids.size()<initial){ ids.push_back(spare_.back());spare_.pop_back(); }
+                m.bind_pages({i,ids,0,initial*256});
+            }
+            G9_CK(hipStreamSynchronize(m.stream()));
+        }
         S_.resize(m_->n_slots());
         const int nv = std::max(1, 4 / (int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
@@ -2606,6 +2627,7 @@ public:
             archive_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
         m_->use_slot(0);
         warmup();
+        for(unsigned i=0;i<tables_.size();i++)release_unused(i);
         // An individual host pin can block for much longer than a writer's
         // latency budget. Opt into a fixed pool before admitting clients.
         if (archive_ && getenv("G9_INK_ARCHIVE_RESERVE") && atoi(getenv("G9_INK_ARCHIVE_RESERVE")) == 1) {
@@ -2830,6 +2852,33 @@ private:
         return true;
     }
 
+    // Private, elastic histories. A reservation is made before touching
+    // the sampler or checkpoint. An exhausted pool leaves both jobs intact.
+    std::vector<std::vector<resident::Page>> tables_;
+    std::vector<resident::Page> spare_;
+    bool grant(unsigned s, int rows) {
+        if(tables_.empty())return true;
+        auto &ids=tables_[s];
+        const size_t n=(rows+255)/256;
+        if(n>ids.size()+spare_.size())return false;
+        if(n<=ids.size())return true;
+        while(ids.size()<n){ids.push_back(spare_.back());spare_.pop_back();}
+        m_->extend_pages({s,ids,size_t(m_->n_past_of(s)),unsigned(n*256)});
+        fprintf(stderr,"paged grant %u rows %d capacity %zu free %zu\n",s,rows,n*256,spare_.size());
+        return true;
+    }
+    void release_unused(unsigned s) {
+        if(tables_.empty())return;
+        const int past=m_->n_past_of(s);
+        auto &ids=tables_[s];
+        const size_t keep=std::max(1,(past+255)/256);
+        if(keep>=ids.size())return;
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        S_[s].ck->drop_after(past);
+        m_->trim_private(s,int(keep*256));
+        while(ids.size()>keep){spare_.push_back(ids.back());ids.pop_back();}
+        fprintf(stderr,"paged trim %u past %d capacity %zu free %zu\n",s,past,keep*256,spare_.size());
+    }
     void finish(int s) {
         Slot & S = S_[s];
         Job & j = *S.job;
@@ -2838,6 +2887,7 @@ private:
         S.reading = false;
         S.requested.clear();
         S.cuts.clear();
+        release_unused(s);
         publish(j, "", true);
         S.job.reset();
         S.smp.reset();
@@ -2854,6 +2904,12 @@ private:
         out.n_prompt = N;
         out.finish = "length";
         S.max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        if(!grant(s,N+std::max(0,S.max_new)+8)){
+            j.err="insufficient free history pages for prompt and reply";
+            publish(j,"",true);
+            S.job.reset();
+            return;
+        }
         S.maxstop = 0;
         for (auto & x : r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false; S.thought = false;

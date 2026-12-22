@@ -55,6 +55,14 @@ public:
     int n_ubatch() const { return T_; }
     int n_past() const { return n_past_; }
     // Invoke only with reserved physical states, while the Pool ticket is pinned.
+    // Private, unshared tables only. Scheduler drains the stream before
+    // returning the suffix to the free list. Future writes rebind those IDs.
+    void trim_private(unsigned state, int limit) {
+        if(!o_.full_pages || state>=unsigned(S_) || sealed_[state] ||
+           limit<1 || limit<n_past_of(state) || limit>page_limit_[state])
+            throw std::runtime_error("unsafe private page release");
+        page_limit_[state]=limit;
+    }
     void extend_pages(const resident::Pool::View &dst);
     void bind_pages(const resident::Pool::View & dest, const resident::Pool::View * src = nullptr);
     void reset();                                          // empty sequence: conv state zero, KV length 0
