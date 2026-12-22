@@ -1,5 +1,8 @@
 """Issue #57. Disconnect mid-prefill, verify slot release and a new reply."""
+import base64
 import http.client
+import struct
+import zlib
 import json
 import sys
 import time
@@ -24,10 +27,23 @@ def check(port):
                     max_tokens=4, temperature=0.2, stream=stream)
 
     route = "/v1/chat/completions"
+    if "--warm" in sys.argv:
+        for task in ("Say hello", "Count to five", "Name three colours"):
+            call(route, prompt(task, False), timeout=60)
+        if "--vision" in sys.argv:
+            def chunk(kind, data):
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            header = struct.pack(">IIBBBBB", 800, 608, 8, 2, 0, 0, 0)
+            pixels = (bytes([0]) + bytes([255, 0, 0]) * 800) * 608
+            png = bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
+            png += chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+            url = "data:image/png;base64," + base64.b64encode(png).decode()
+            call(route, prompt([{"type": "text", "text": "Describe this image."},
+                                {"type": "image_url", "image_url": {"url": url}}], False), timeout=120)
     para = "long text used to occupy context and test GPU release after client abort"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        body = prompt("Reply with only OK.\n\n" + para * 9000, True)
+        body = prompt("Reply with only OK.\n\n" + para * 9000 + " a" * 45000, True)
         conn.request("POST", route, json.dumps(body), {"Content-Type": "application/json"})
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
