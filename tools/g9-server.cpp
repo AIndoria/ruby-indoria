@@ -86,6 +86,8 @@ struct ImgSpan {
 // Private one-card Qwen4 experiment. Request selection is a scheduling hint,
 // not authentication. Only expose this build to a trusted local client.
 static int second_ctx = 0;
+static bool elastic = false;
+static const char * pool_busy = "Qwen context pool full: keep the other history or reduce the requested budget";
 static int request_ctx(int large, bool personal) { return second_ctx && !personal ? second_ctx : large; }
 
 struct GenReq {
@@ -377,7 +379,8 @@ public:
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
-        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path; o.second_ctx = second_ctx;
+        QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8; o.n_slots = n_slots; o.dflash_path = dflash_path; o.second_ctx = elastic ? n_ctx/2 : second_ctx;
+        o.row_pool = elastic;
         m_ = std::make_unique<Qwen35>(f_, mc_.qwen, o);
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
@@ -1619,7 +1622,34 @@ private:
     }
 
     // waiting requests into idle slots
+    // Called between decode rounds. Never rebind from a reader's yield hook.
+    // Keep pending prefill, lookahead and promised reply space for the other job.
+    int need_rows(const Job& j) const {
+        const int64_t need=int64_t(j.T.size())+std::max(0,j.r.max_tokens-j.gen0)+8;
+        return int(std::min<int64_t>(int64_t(n_ctx_)+1,need));
+    }
+    int held_rows(int s) const {
+        const auto &slot=S_[s];
+        return std::max(int(slot.cur.size()),slot.job ? need_rows(*slot.job) : 0);
+    }
+    bool pool_grant(int s, const Job &j) {
+        const int need=need_rows(j);
+        const int other=held_rows(1-s);
+        size_t moved=0;
+        const int before=S_[0].cap;
+        const auto t=clk::now();
+        if (!m_->reserve_rows(s==0 ? need : other,s==1 ? need : other,moved)) return false;
+        for (int i=0;i<2;i++) {
+            S_[i].cap=m_->slot_ctx(i);
+            live_[i].n_ctx.store(S_[i].cap,std::memory_order_relaxed);
+        }
+        fprintf(stderr,"pool: admit %d want %d keep %d before %d grant %d %d moved %zu ms %.4f\n",
+                s,need,other,before,S_[0].cap,S_[1].cap,moved,
+                std::chrono::duration<double,std::milli>(clk::now()-t).count());
+        return true;
+    }
     void admit() {
+        if (elastic && (S_[0].reading || S_[1].reading)) return;
         std::lock_guard<std::mutex> lk(qm_);
         while (!q_.empty()) {
             if (second_ctx) {
@@ -1649,6 +1679,26 @@ private:
                 if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
             }
             if (best < 0) break;
+            if (elastic) {
+                const Job &j=*q_.front();
+                // With two cold slots and two queued requests, anchor the larger one.
+                // A matching checkpoint always has priority over expected size.
+                if (!bl && !S_[0].job && !S_[1].job && S_[0].cur.empty() && S_[1].cur.empty())
+                    best=(q_.size()>1 && T.size()<q_[1]->T.size()) ? 1 : 0;
+                if (!pool_grant(best,j)) {
+                    const int alt=1-best;
+                    // Wait for a live neighbor to release its unconsumed grant.
+                    if (S_[alt].job && need_rows(j)<=n_ctx_) break;
+                    if (!bl && !S_[alt].job && pool_grant(alt,j)) best=alt;
+                    else {
+                        fprintf(stderr,"pool: declined %d keep %d %d\n",need_rows(j),held_rows(0),held_rows(1));
+                        q_.front()->err=pool_busy;
+                        publish(*q_.front(),"",true);
+                        q_.pop_front();
+                        continue;
+                    }
+                }
+            }
             Slot & S = S_[best];
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
@@ -1765,6 +1815,7 @@ private:
     // so together they do more than in turns. While others decode its kernels stay on G9_READ_CUS CUs (they would starve
     // decode's small ones), else they get the whole card. The chunks, so the arithmetic, are the same either way.
     void open_reader(QwenOptions o) {
+        if (elastic) return; // the separate reader borrows KV addresses
         rd_cus_ = getenv("G9_READ_CUS") ? std::max(8, atoi(getenv("G9_READ_CUS"))) : 40;
         if (sched_ && S_.size() >= 2 && (m_->split() || m_->tsplit())) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it on a split across cards%s)\n",
@@ -3474,17 +3525,27 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (const char *small = getenv("G9_QWEN_SECOND_CTX")) {
+        elastic = getenv("G9_QWEN_POOL") && std::string(getenv("G9_QWEN_POOL"))=="1";
+        if (elastic) {
+            std::string rule=getenv("G9_QWEN_POOL_PLACEMENT") ? getenv("G9_QWEN_POOL_PLACEMENT") : "";
+            if (!rule.empty() && rule!="nearest" && rule!="recent" && rule!="midpoint" && rule!="far" && rule!="step16")
+                throw std::runtime_error("unknown Qwen pool placement");
+        }
+        const std::string half = std::to_string(n_ctx/2);
+        if (elastic && (getenv("G9_QWEN_SECOND_CTX") || n_ctx<8192 || n_ctx%2048 ||
+                        mtp_d<=0 || mtp_d>4 || chat_resume_mb))
+            throw std::runtime_error("G9_QWEN_POOL needs explicit MTP depth 1-4, aligned total context and no archive or static split");
+        if (const char *small = elastic ? half.c_str() : getenv("G9_QWEN_SECOND_CTX")) {
             char *end = nullptr;
             const long n = strtol(small, &end, 10);
             if (!*small || *end || n < 4096 || n >= n_ctx || n % 1024 || n_ctx % 1024 || !ctx_given ||
                 arch != Arch::QWEN35 || !mc.qwen.qwen4 || mc.qwen.idx_pool != 4 || n_ctx > mc.qwen.n_ctx_train ||
-                !kv_q8 || n_slots != 2 || !dflash_path.empty() || !mtp_file.empty() ||
+                !kv_q8 || n_slots != 2 || !dflash_path.empty() || (!mtp_file.empty() && (!elastic || mtp_file!="none")) ||
                 getenv("G9_SPLIT") || getenv("G9_TSPLIT") || getenv("G9_RSPLIT") ||
                 (getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST"))) ||
                 (getenv("G9_FIT_QSA") && !atoi(getenv("G9_FIT_QSA"))))
                 throw std::runtime_error("G9_QWEN_SECOND_CTX needs aligned Qwen4 --ctx and smaller second context, --slots 2, --kv q8_0, one card");
-            second_ctx = int(n);
+            if (!elastic) second_ctx = int(n);
         }
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
@@ -3572,6 +3633,14 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
+                if (elastic) {
+                    if (cards.size()!=1) throw std::runtime_error("Qwen pool needs one device");
+                    const auto plan=fit_qwen(ff,mc.qwen,true,true,2);
+                    const auto need=plan.need_pair(n_ctx/2,n_ctx/2);
+                    fprintf(stderr,"pool: %d total, estimated %zu free %zu\n",n_ctx,need,plan.free);
+                    if (need>plan.free) throw std::runtime_error("Qwen pool does not fit");
+                    continue;
+                }
                 if (second_ctx) {
                     if (cards.size() != 1) throw std::runtime_error("Qwen4 mixed contexts require one card");
                     const auto plan = fit_qwen(ff, mc.qwen, mtp_d > 0, true, 2);
@@ -3728,6 +3797,7 @@ int main(int argc, char ** argv) {
         json m = {{"id", alias}, {"object", "model"}, {"created", (int64_t) time(nullptr)}, {"owned_by", "ruby"},
                   {"type", "model"}, {"display_name", alias}, {"created_at", g9api::rfc3339_now()}, {"n_ctx", request_ctx(n_ctx,false)}};
         if (second_ctx) m["g9_personal_ctx"] = n_ctx;
+        if (elastic) m["g9_shared_capacity"] = n_ctx;
         json j = {{"object", "list"}, {"data", json::array({m})}, {"has_more", false}, {"first_id", alias}, {"last_id", alias}};
         if (vis) j["data"][0]["meta"] = video_meta(*vis, video_def);   // --mmproj only: what media it reads
         rag.model_entries(j["data"]);
@@ -4034,7 +4104,7 @@ int main(int argc, char ** argv) {
     // its chat at once. N is held to half the context.
     static const int ctx_room = getenv("G9_CTX_ROOM") ? std::max(0, atoi(getenv("G9_CTX_ROOM"))) : 0;
     auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, limit(p) / 2, (int) p.g.max_tokens})); };
-    auto too_long = [&](const Prep & p) { return (ctx_400 || second_ctx) && p.toks.size() + reply_room(p) > size_t(limit(p)); };
+    auto too_long = [&](const Prep & p) { return (ctx_400 || second_ctx || elastic) && p.toks.size() + reply_room(p) > size_t(limit(p)); };
     auto too_long_msg = [&](const Prep & p) {
         fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d and a reply needs %d of them (400)\n", p.toks.size(),
                 limit(p), reply_room(p));
@@ -4091,7 +4161,9 @@ int main(int argc, char ** argv) {
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
-            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { if (elastic && std::string(e.what())==pool_busy) oai_err(res,409,e.what(),"context_pool_full");
+                else oai_err(res, 500, e.what(), "server_error");
+                return; }
             const std::string fin = !r.msg.tool_calls.empty() ? "tool_calls" : r.o.finish;
             json ch = {{"index", 0}, {"message", oai_message(r.msg)}, {"finish_reason", fin}};
             if (want_lp) ch["logprobs"] = lp_json(r.o);
