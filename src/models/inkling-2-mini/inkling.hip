@@ -560,12 +560,16 @@ __global__ void k_mv_f32(const float * __restrict__ W, const float * __restrict_
 // the same, a block a row (long rows: the router, the control down projections)
 // One weight row for all active router columns. Keep strided_dot's nine products
 // and the four wave sums in their single-column order.
-template<int B>
+template<int B, bool Tiled=false>
 __global__ void k_router_cols(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int N) {
     __shared__ float sh[B][4];
     constexpr int E = 2304;
     const int t = threadIdx.x;
     const float * w = W + blockIdx.x * E;
+    if constexpr (Tiled) {
+        x += blockIdx.y * B * E;
+        y += blockIdx.y * B * N;
+    }
     float a[B] = {};
 #pragma unroll
     for (int j = 0; j < 9; ++j) {
@@ -2242,6 +2246,14 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
     static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
     if (bat_) {   // decode_batch: decode's kernels, a column each (blockIdx.y)
+        // Compare widths at eight writers without changing the original
+        // one-to-four path. Each workgroup still reduces in the same order.
+        static const int cols = getenv("G9_INK_F32_COLS") ? atoi(getenv("G9_INK_F32_COLS")) : 0;
+        if (K == 2304 && nt_ == 8) {
+            if (cols == 2) { k_router_cols<2,true><<<dim3(N,4),256,0,st_>>>(W,x,out,N); return; }
+            if (cols == 4) { k_router_cols<4,true><<<dim3(N,2),256,0,st_>>>(W,x,out,N); return; }
+            if (cols == 8) { k_router_cols<8><<<N,256,0,st_>>>(W,x,out,N); return; }
+        }
         if (K == 2304 && nt_ >= 2 && nt_ <= 4) {
             if (nt_ == 2) k_router_cols<2><<<N, 256, 0, st_>>>(W, x, out, N);
             if (nt_ == 3) k_router_cols<3><<<N, 256, 0, st_>>>(W, x, out, N);
