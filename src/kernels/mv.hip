@@ -985,6 +985,66 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     mv_fast_body<T, 1, 0>(W0 + (size_t) ids[z] * mat_bytes, y + (z / 8) * yz, 0, out + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
+// One wave intersects the seven bit planes of 128 expert IDs. Within
+// each matching set, pair adjacent selections in the original order.
+// Store [peer+1,expert] at leaders, zero peer at singles, -1 at followers.
+__global__ void k_ink_pairs(const int * ids, int n, int * plan) {
+    const int i = threadIdx.x, id = i < n ? ids[i] : 0;
+    uint64_t peers = __ballot(i < n);
+#pragma unroll
+    for (int b = 0; b < 7; ++b) {
+        const bool bit = (id >> b) & 1;
+        const uint64_t mask = __ballot(bit);
+        peers &= bit ? mask : ~mask;
+    }
+    if (i >= n) return;
+    const uint64_t lower = (uint64_t(1) << i) - 1;
+    const uint64_t above = peers & ~(lower | (uint64_t(1) << i));
+    const int peer1 = above ? 1 + __builtin_ctzll(above) : 0;
+    plan[i] = (__builtin_popcountll(peers & lower) & 1) ? -1 : (id | (peer1 << 8));
+}
+
+void ink_plan_pairs(const int * ids, int n, int * plan, hipStream_t s) {
+    k_ink_pairs<<<1, 64, 0, s>>>(ids, n, plan);
+}
+
+// A block takes the same branch in all waves. The same split-K and
+// reduction as mv_q8_ids apply to both outputs. No resort or scatter.
+template <ggml_type T>
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(T == GGML_TYPE_NVFP4 ? 6 : G9_FASTN_WPE)))
+k_ink_mv_pairs(const uint8_t * __restrict__ w, size_t bytes, const int * plan,
+               const block_q8_1 * y, int pitch, int shift, float * out, int N,
+               int full, int rem, int tail, size_t group) {
+    const int a = blockIdx.z, code = plan[a];
+    if (code < 0) return;
+    const int b = (code >> 8) - 1;
+    const auto * W = w + size_t(code & 127) * bytes;
+    const auto * x = y + (a >> shift) * pitch;
+    float * dst = out + a * N;
+    if (b < 0)
+        mv_fast_body<T,1,0>(W,x,0,dst,0,N,full,rem,tail,group,0);
+    else
+        mv_fast_body<T,2,0>(W,x,((b >> shift) - (a >> shift)) * pitch,
+                             dst,(b - a) * N,N,full,rem,tail,group,0);
+}
+
+bool ink_mv_pairs(const DevMat & W, const int * plan, int writers, bool gate,
+                  const void * y, float * out, hipStream_t s) {
+    const auto & L = W.L;
+    if (L.row || g_generic || writers < 2 || writers > 8) return false;
+    const int S = ids_waves(L);
+    auto launch = [&](auto tag) {
+        const dim3 grid((unsigned)L.n_rg,1,(unsigned)writers*8);
+        k_ink_mv_pairs<decltype(tag)::value><<<grid,64*S,2*S*64*sizeof(float),s>>>(
+            W.d,L.mat_bytes,plan,(const block_q8_1 *)y,L.K/QK8,gate?3:0,out,
+            L.N,L.nsb_full,L.rem,L.W_tail,L.rg_bytes);
+    };
+    if (L.type == GGML_TYPE_NVFP4) launch(std::integral_constant<ggml_type,GGML_TYPE_NVFP4>{});
+    else if (L.type == GGML_TYPE_Q8_0) launch(std::integral_constant<ggml_type,GGML_TYPE_Q8_0>{});
+    else return false;
+    return true;
+}
+
 bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s) {
     const V4Layout & L = W.L;
     if (L.row || g_generic || rows < 2 || rows > 4) return false;
