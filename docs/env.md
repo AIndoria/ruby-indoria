@@ -42,6 +42,21 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | stable |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | stable |
 
+## Optional Qwen4 kernels
+
+These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
+
+| Setting | What it changes |
+|---|---|
+| `G9_R3_MOE=3` | Tiles the expert down projection for short batches. Use 2 for paired gate/up only or 1 for both. |
+| `G9_R5_ROUTER=1` | Selects the top eight experts in parallel. |
+| `G9_R6_HC=1` | Splits the hyper-connection mixer work on one card. |
+| `G9_R8_FUSE=1` | Combines small attention operations. |
+| `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
+| `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
+
+Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output.
+
 ## Attention and KV cache
 
 | Variable | Default | What it does | When to use it | Status |
@@ -171,7 +186,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NO_SMTP` | unset | g9-server: no sampled MTP when temperature > 0 (plain sampling instead). | A/B. | debug |
 | `G9_SRV_PROF` | unset | g9-server: each request log line adds the plain decode steps since the last one (mean width, ms a step in decode / pick / emit). Syncs after every decode step. | Profiling the slot scheduler. | debug |
 | `G9_VRAM_LIMIT_GB` | unset | g9-gen / g9-server: set the rest of the card aside first, so it behaves like an N GB card (GiB, like a card's nominal size); the fit check and every allocation then see only N GB. | Testing 16 GB cards on a 32 GB one. | test |
-| `G9_PROMPT_WHOLE` | 1 | Tokenize rendered chat history together. Special-token text supplied by the user stays separate. | Set to 0 for per-part tokenization. | on |
+| `G9_PROMPT_WHOLE` | 1 | Tokenize rendered chat history together. Special-token text supplied by the user stays separate. | Set to 0 for per-part tokenization in both text and vision requests. | on |
 | `G9_PARALLEL_DEFAULT` | 1 | Use the template default when the client omits `parallel_tool_calls`. | Set to 0 to default to one call. | on |
 | `G9_ARGS_SET_MAX` | 8 | For Qwen Coder tool grammar, track the argument names used and enforce required names. Above the limit only the required set is tracked if it fits. | Set to 0 for the earlier grammar. | on |
 | `G9_THINK_ROOM` | unset | Reserve space for the answer on Qwen. Set to 1 to enable, 0 to disable. When unset, enabled only for 4B structured JSON with thinking. The automatic reserve starts at 128 available output tokens. | [Thinking budgets](clients.md#thinking-budgets) | model dependent |

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.0"><img alt="v2.2.0" src="https://img.shields.io/badge/release-v2.2.0-d4143f"></a>
+  <a href="https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.1"><img alt="v2.2.1" src="https://img.shields.io/badge/release-v2.2.1-d4143f"></a>
   <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d4143f">
   <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-1%20or%202%20MI50%2032%20GB-success">
@@ -25,11 +25,11 @@
 
 ---
 
-**Ruby 2.2.0** runs Qwen and Inkling GGUF files and adds experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
+**Ruby 2.2.1** runs Qwen and Inkling GGUF files and includes experimental Flint and Clef support on AMD gfx906 cards. It ships as a Docker image with an
 OpenAI-compatible server, an Anthropic endpoint and [Ruby-Harness](harness/README.md) for terminal use.
 
-On one MI50 32 GB at 150 W, Qwen4-35B-A3B reads a 512-token prompt at **1,727 tok/s** and writes at
-**159 tok/s** with MTP 1. Qwen3.5 9B writes at **105 tok/s** and 4B at **163 tok/s** without MTP.
+In the 2.2.0 tests on one MI50 32 GB at 150 W, Qwen4-35B-A3B read a 512-token prompt at **1,727 tok/s** and wrote at
+**159 tok/s** with MTP 1. Qwen3.5 9B wrote at **105 tok/s** and 4B at **163 tok/s** without MTP.
 [Measurements against 2.1.3](bench/2.2.0.md) · [Changes and credits](CHANGELOG.md)
 
 Ruby runs GGUF models on gfx906 with its own GPU kernels: native-quant matvecs, int8 prefill GEMMs, fused Gated
@@ -172,6 +172,21 @@ Clef scores supplied choices with one inference at a time. The reference check i
 
 [Historical benchmark logs](bench/README.md) · [2.2.0 results](bench/2.2.0.md) · [Releases](https://github.com/G0ldd1/ruby-gfx906/releases) · [Changelog](CHANGELOG.md)
 
+## New in 2.2.1
+
+**If you serve images or video, update to 2.2.1.** Ruby restricts what the decoder can open for uploads and files under `--video-dir`. See the [security notice](docs/security-2.2.1.md) for affected versions and workarounds.
+
+Adding or removing a picture now keeps the shared text in the cache. In a 5,269-token chat, Ruby reused 5,268 tokens on both follow-ups.
+
+| Prompt tokens processed | 2.2.0 | 2.2.1 |
+|---|---:|---:|
+| Add a picture | 5,315 | 46 |
+| Remove it | 5,316 | 48 |
+
+Tool calls and structured replies preserve small exponents and long integer IDs. Inkling gets new decode kernels. Qwen4 adds optional kernels and a [six-task server benchmark](bench/bench6.py). The Qwen4 defaults stay the same.
+
+[Changes, limitations and credits](CHANGELOG.md#221) · [Qwen4 settings](docs/env.md#optional-qwen4-kernels)
+
 ## New in 2.2.0
 
 <picture>
@@ -290,6 +305,8 @@ Qwen3.8-27B tensor split reached 69.1 and 82.8 respectively. [Test details](benc
   567 tok/s in total with 8 chats. One chat isn't faster.
 
 ## Images and video
+
+Use `image_url` for still images and `video_url` for video. Since 2.2.1, sending a video as an image returns HTTP 400.
 
 Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.5 9B and 4B read pictures (`image_url`) and video (`video_url`) when started with their vision
 projector (`MMPROJ` / `--mmproj`). Video is sampled by frame rate and a frame budget, with each frame's time kept;
