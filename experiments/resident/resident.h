@@ -25,6 +25,7 @@ public:
         unsigned state;
         const std::vector<Page>& pages;
         size_t committed;
+        unsigned limit;
     };
     struct Fork { Handle child; Fence fence; };
 private:
@@ -47,7 +48,7 @@ private:
         unsigned readers=0;
         bool busy=false;
         Entry(std::vector<unsigned>& states,Handle key):state(states),h(key){}
-        View view() const {return {state.i,table,past.ids.size()};}
+        View view() const {return {state.i,table,past.ids.size(),limit};}
     };
     using Ref=std::shared_ptr<Entry>;
     struct Op { Ref src,dst; Prefix append; };

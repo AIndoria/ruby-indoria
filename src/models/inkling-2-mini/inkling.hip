@@ -807,6 +807,19 @@ __device__ __forceinline__ void kv_put_q8(__half * c, int64_t i, float x, int64_
     if ((i & 31) == 0) ((__half *) (qc + n))[i >> 5] = __float2half(d);
 }
 
+// A page starts at the same plane offset for every position in a table.
+// Keep the legacy quantizer and scale calculation unchanged.
+__device__ __forceinline__ void put_page(__half * dst, int64_t row, float x, int64_t n,
+        const resident::Page * map, int head, int pos, int dim) {
+    if (map) {
+        using L = resident::Layout;
+        dst += size_t(map[pos/L::rows]) * (L::page_bytes/sizeof(__half));
+        row = (head * L::rows + pos % L::rows) * L::width + dim;
+        n = L::heads * L::rows * L::width;
+    }
+    kv_put_q8(dst,row,x,n);
+}
+
 // K and V of T tokens, a block a (kv head, K or V), D = 128 threads, the tokens in order: conv (+ dynamic taps), then
 // K clip x thr / max(|x|, thr) or V rms norm, stored f16 into the cache row of position pos0 + t (ring: mod ring)
 // (Q8: quantized q8_0, kv_put_q8; kc / vc are then the int8 + scale buffers)
@@ -814,13 +827,13 @@ template <bool Q8>
 __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, float * __restrict__ sk, float * __restrict__ sv, int HK, const float * __restrict__ dk,
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
-        const int * __restrict__ dpos, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
+        const int * __restrict__ dpos, const DStepSlot * __restrict__ bs, int64_t cst, int64_t kvs, const resident::Page * map) {
     __shared__ float sh[2];
     if (dpos) pos0 = *dpos;
     int t0 = 0;
     if (bs) {   // decode_batch: column blockIdx.y alone, its slot's conv state and cache, its position
         t0 = blockIdx.y; T = t0 + 1;
-        const int sl = bs[t0].kv;
+        const int sl = bs[t0].kv; if (map) map += sl * (R / resident::Layout::rows);
         sk += sl * cst; sv += sl * cst; kc += sl * kvs; vc += sl * kvs; pos0 = bs[t0].pos - t0;
     }
     const bool isv = blockIdx.x >= HK;
@@ -832,7 +845,7 @@ __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const
         const float ss = sum128(y * y, sh);
         const int p = pos0 + t;
         const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-        if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+        if constexpr (Q8) put_page(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C, map, hk, p, c % 128);
         else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
         else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
         __syncthreads();   // sh is reused by the next token
@@ -843,7 +856,7 @@ __global__ void __launch_bounds__(128) k_kv(const float * __restrict__ kp, const
 template <bool Q8>
 __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, const float * __restrict__ vp, const float * __restrict__ wk,
         const float * __restrict__ wv, const float * __restrict__ sk, const float * __restrict__ sv, int HK, const float * __restrict__ dk,
-        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R) {
+        const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, const resident::Page * map) {
     __shared__ float sh[2];
     const bool isv = blockIdx.x >= HK;
     const int hk = isv ? blockIdx.x - HK : blockIdx.x, C = HK * 128, c = hk * 128 + threadIdx.x, t = blockIdx.y;
@@ -852,7 +865,7 @@ __global__ void __launch_bounds__(128) k_kv_n(const float * __restrict__ kp, con
     const float ss = sum128(y * y, sh);
     const int p = pos0 + t;
     const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-    if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+    if constexpr (Q8) put_page(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C, map, hk, p, c % 128);
     else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
     else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
 }
@@ -930,7 +943,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         const float * __restrict__ dv, float scale, float thr, float eps, __half * __restrict__ kc, __half * __restrict__ vc, int pos0, int ring, int R, int T,
         const int * __restrict__ dpos, float * __restrict__ q, const float * __restrict__ qs, const float * __restrict__ rr,
         const float * __restrict__ rs, int nr, float rthr, const float * __restrict__ taus, const float * __restrict__ bias, int ext,
-        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs = nullptr, int64_t cst = 0, int64_t kvs = 0) {
+        float * __restrict__ tbl, int H, const DStepSlot * __restrict__ bs, int64_t cst, int64_t kvs, const resident::Page * map) {
     if (dpos) pos0 = *dpos;
     if ((int) blockIdx.x < 2 * HK) {
         const int bx = blockIdx.x;
@@ -938,7 +951,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
         int t0 = 0;
         if (bs) {   // decode_batch: column blockIdx.y alone (k_kv's)
             t0 = blockIdx.y; T = t0 + 1;
-            const int sl = bs[t0].kv;
+            const int sl = bs[t0].kv; if (map) map += sl * (R / resident::Layout::rows);
             sk += sl * cst; sv += sl * cst; kc += sl * kvs; vc += sl * kvs; pos0 = bs[t0].pos - t0;
         }
         const bool isv = bx >= HK;
@@ -950,7 +963,7 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
             const float ss = sum128(y * y, sh);
             const int p = pos0 + t;
             const int64_t row = ((int64_t) (c / 128) * R + (ring ? p % ring : p)) * 128 + c % 128;   // head-major
-            if constexpr (Q8) kv_put_q8(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C);
+            if constexpr (Q8) put_page(isv ? vc : kc, row, isv ? y * rsqrtf(ss / 128 + eps) : y * (thr / fmaxf(sqrtf(ss), thr)), (int64_t) R * C, map, hk, p, c % 128);
             else if (isv) vc[row] = __float2half(y * rsqrtf(ss / 128 + eps));
             else kc[row] = __float2half(y * (thr / fmaxf(sqrtf(ss), thr)));
             __syncthreads();   // sh is reused by the next token
@@ -1008,11 +1021,11 @@ __global__ void __launch_bounds__(128) k_kvqr(const float * __restrict__ kp, con
 // K and V int8 (2 16-byte loads each) and both scales loaded at the top of the step; V dequantized (e x d_v x int8).
 // q.k: 1 the int8 K in f32 (x d_k after the 32 FMAs); 2 q quantized q8_0 too (a lane's 32 dims, once a block) and
 // q.k = d_q d_k sum sdot4 (llama.cpp's q8_0 attention, and Qwen's KD path, do the same).
-template <bool SP, int KQ, bool DecodeQ8 = false, bool FullQ8 = false>
+template <bool SP, int KQ, bool DecodeQ8 = false, bool FullQ8 = false, bool Paged = false>
 __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int HK, int gqa, int pos0, int nswa, int ring, int R, const float * __restrict__ tbl, int ext, const float * __restrict__ sink,
         float scale, const float * __restrict__ gate, float * __restrict__ o, const int * __restrict__ dpos, Q8B * __restrict__ oq,
-        int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt, const DStepSlot * __restrict__ bs, int64_t kvs, int dlo, int slo) {
+        int smin, float * __restrict__ pbuf, unsigned * __restrict__ cnt, const DStepSlot * __restrict__ bs, int64_t kvs, int dlo, int slo, const resident::Page * map) {
     constexpr int D = 128, DL = 32;
     __shared__ float sm[4], sl[4], sa[4][D];
     __shared__ int slast;
@@ -1021,6 +1034,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     if (bs) {   // decode_batch: the column's slot; the kernel decode would run at its position (else return)
         const int p1 = bs[tok].pos + 1;
         if (p1 > dlo || (SP ? p1 <= slo : p1 > slo)) return;
+        if constexpr (Paged) map += bs[tok].kv * (R / resident::Layout::rows);
         kc += bs[tok].kv * kvs; vc += bs[tok].kv * kvs; pos0 = bs[tok].pos - tok;
         pbuf += (int64_t) tok * H * gridDim.z * (D + 2); cnt += tok * H;
     }
@@ -1052,7 +1066,7 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
     }
     // KQ > 0: the int8 rows (element index = the f16 one), the scales after the n = HK R D int8 (scale index row >> 5)
     const int8_t * kq8 = (const int8_t *) kc, * vq8 = (const int8_t *) vc;
-    const __half * ksc = (const __half *) (kq8 + (int64_t) HK * R * D), * vsc = (const __half *) (vq8 + (int64_t) HK * R * D);
+    const __half * ksc = (const __half *) (kq8 + (Paged ? 0 : (int64_t) HK * R * D)), * vsc = (const __half *) (vq8 + (Paged ? 0 : (int64_t) HK * R * D));
     float m = -INFINITY, z = 0.0f;
     if constexpr (FullQ8) {
         // Stage just the next key. Adding the next value too crosses the 128-VGPR
@@ -1060,6 +1074,11 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
         const int k0 = ks + w * 16 + g, base = hk * R * D + part * DL;
         struct Line { uint4 x, y; __half d; };
         auto get = [&](const int8_t * buf, const __half * sc, int kp) {
+            if constexpr (Paged) {
+                const auto addr = resident::Layout::lookup(map,0,hk,kp);
+                const auto * p = (const uint4 *)(buf + addr.code + part * DL);
+                return Line{p[0],p[1],((const __half *)(buf + addr.scale))[part]};
+            }
             const int r = base + kp * D;
             const auto * p = (const uint4 *) (buf + r);
             return Line{p[0], p[1], sc[r >> 5]};
@@ -1113,11 +1132,16 @@ __global__ void __launch_bounds__(256) k_attn(const float * __restrict__ q, cons
             }
         } else {
             // the step's loads first (K, V, both scales: 68 bytes a lane in flight; f16 issues 64 of K, then V later)
-            const uint4 * kr = (const uint4 *) (kq8 + row), * vr = (const uint4 *) (vq8 + row);
+            int64_t bytes = row, scale_row = row >> 5;
+            if constexpr (Paged) {
+                const auto addr = resident::Layout::lookup(map,0,hk,kp);
+                bytes = addr.code + part * DL; scale_row = addr.scale / 2 + part;
+            }
+            const uint4 * kr = (const uint4 *) (kq8 + bytes), * vr = (const uint4 *) (vq8 + bytes);
             uint4 kw[2];
             kw[0] = kr[0]; kw[1] = kr[1]; vw[0] = vr[0]; vw[1] = vr[1];
-            const float dk = __half2float(ksc[row >> 5]);
-            dv = __half2float(vsc[row >> 5]);
+            const float dk = __half2float(ksc[scale_row]);
+            dv = __half2float(vsc[scale_row]);
             if constexpr (KQ == 2) {
                 const int * k4 = (const int *) kw;
                 int si = 0;
@@ -1574,7 +1598,11 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float * __restrict__ q, 
 
 // k_attn for the cache type (kvq_: 0 f16, 1 / 2 q8_0)
 template <bool SP>
-static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode, bool full = false) {
+static decltype(&k_attn<SP, 0>) attn_kernel(int kq, bool decode, bool full, bool mapped) {
+    if (mapped) {
+        if constexpr (SP) if (full && decode) return k_attn<true,1,true,true,true>;
+        return decode ? k_attn<SP,1,true,false,true> : k_attn<SP,1,false,false,true>;
+    }
     if constexpr (SP) if (full && decode && kq == 1) return k_attn<true, 1, true, true>;
     if (decode && kq == 1) return k_attn<SP, 1, true>;
     return kq == 2 ? k_attn<SP, 2> : kq == 1 ? k_attn<SP, 1> : k_attn<SP, 0>;
@@ -1952,6 +1980,13 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
     }
     S_ = std::max(1, std::min(8, o.n_slots));
     npast_.assign(S_, 0);
+    int plane = 0;
+    if (o.full_pages) {
+        if (kvq_ != 1 || HK != 8 || o.n_ctx <= 0 || o.n_ctx % resident::Layout::rows)
+            throw std::runtime_error("paged Inkling requires q8, 8 KV heads and page-aligned capacity");
+        slab_.alloc(size_t(o.full_pages)*resident::Layout::page_bytes);
+        maps_.alloc(size_t(S_)*(o.n_ctx/resident::Layout::rows)*sizeof(resident::Page));
+    }
     vis_.resize(order.size());
     for (size_t i = 0; i < order.size(); ++i) {
         Visit & v = vis_[i];
@@ -1962,11 +1997,13 @@ Inkling::Inkling(const GGUFFile & f, const InklingConfig & c, const InkOptions &
             v.kvb = (size_t) v.kv_rows * CK + (size_t) v.kv_rows * HK * (D / 32) * 2;
         } else v.kvb = (size_t) v.kv_rows * CK * 2;
         v.kvb = (v.kvb + 255) & ~(size_t) 255;   // each slot's cache 256-byte aligned
-        v.k.alloc(v.kvb * S_); v.v.alloc(v.kvb * S_);
+        if (o.full_pages && !v.swa) { v.plane = plane; plane += 2; }
+        else { v.k.alloc(v.kvb * S_); v.v.alloc(v.kvb * S_); }
         convn_ = (size_t) 3 * (2 * CK + 2 * E);
         v.conv.alloc(convn_ * 4 * S_);
         G9_CK(hipMemset(v.conv.p, 0, v.conv.n));
     }
+    if (o.full_pages && plane != 16) throw std::runtime_error("unexpected full visit count");
     const int H = c.n_head[0], CQ = H * D, F = c.expert_ff, KU = c.n_expert_used, T = T_;
     const size_t mx = (size_t) std::max({CQ, 2 * E, 2 * F, E});
     for (DevBuf * b : {&inp_, &xm_, &moe_, &att_, &ao_, &gate_, &q_, &ctl_})
@@ -2027,6 +2064,61 @@ Inkling::~Inkling() {
     if (st_) (void) hipStreamDestroy(st_);
 }
 
+// Both source and destination must stay leased until this stream completes.
+// Only the incomplete tail needs copying. Never write into a shared page.
+__global__ void partial_page(uint8_t * dst, const uint8_t * src, int rows) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= 16*8*rows*8) return;
+    const int lane = i%8, pos = (i/8)%rows, head = (i/8/rows)%8, plane = i/(8*rows*8);
+    const auto a = resident::Layout::at(0,plane,head,pos);
+    ((uint4 *)(dst+a.code))[lane] = ((const uint4 *)(src+a.code))[lane];
+    if (!lane) *(uint64_t *)(dst+a.scale) = *(const uint64_t *)(src+a.scale);
+}
+
+void Inkling::check_pages(int s, int pos, int count) const {
+    if (o_.full_pages && (pos < sealed_[s] || count < 1 || pos > page_limit_[s] - count))
+        throw std::runtime_error("invalid paged write or attempt to rewind into a shared prefix");
+}
+
+void Inkling::bind_pages(const resident::Pool::View & dst, const resident::Pool::View * src) {
+    using L = resident::Layout;
+    const auto n = dst.committed, common = n/L::rows;
+    if (!o_.full_pages || dst.state >= unsigned(S_) || !dst.limit || dst.limit > unsigned(o_.n_ctx) ||
+        n > dst.limit || dst.pages.size() != (dst.limit+L::rows-1)/L::rows ||
+        bool(n) != bool(src) || *std::max_element(dst.pages.begin(),dst.pages.end()) >= o_.full_pages)
+        throw std::runtime_error("invalid paged destination");
+    if (src && (src->state >= unsigned(S_) || src->state == dst.state ||
+        src->committed != n || n_past_of(src->state) != int(n) || src->pages.size() < (n+L::rows-1)/L::rows ||
+        !std::equal(dst.pages.begin(), dst.pages.begin()+common, src->pages.begin()) ||
+        (n%L::rows && src->pages[common] == dst.pages[common])))
+        throw std::runtime_error("invalid clone boundary");
+    page_limit_[dst.state] = 0;
+    auto * table = maps_.as<resident::Page>() + dst.state*(o_.n_ctx/L::rows);
+    G9_CK(hipMemcpyAsync(table,dst.pages.data(),dst.pages.size()*sizeof(resident::Page),hipMemcpyHostToDevice,st_));
+    use_slot(dst.state);
+    reset();
+    if (src) {
+        auto to = state_regions();
+        use_slot(src->state);
+        auto from = state_regions();
+        use_slot(dst.state);
+        if (from.size()!=to.size()) throw std::runtime_error("clone layout changed");
+        for (size_t i=0;i<to.size();++i) {
+            if (from[i].bytes!=to[i].bytes) throw std::runtime_error("clone region changed");
+            G9_CK(hipMemcpyAsync(to[i].dev,from[i].dev,to[i].bytes,hipMemcpyDeviceToDevice,st_));
+        }
+        if (const int tail = n%L::rows) {
+            auto page = [&](unsigned id){return slab_.as<uint8_t>() + id*L::page_bytes;};
+            partial_page<<<tail*4,256,0,st_>>>(page(dst.pages[common]),page(src->pages[common]),tail);
+            G9_CK(hipGetLastError());
+        }
+        sealed_[src->state] = std::max(sealed_[src->state],int(common*L::rows));
+    }
+    sealed_[dst.state] = int(common*L::rows);
+    page_limit_[dst.state] = dst.limit;
+    n_past_ = int(n);
+}
+
 void Inkling::reset() {
     for (Visit & v : vis_) G9_CK(hipMemsetAsync(v.conv.as<float>() + (size_t) slot_ * convn_, 0, convn_ * 4, st_));
     pend_ = PendConv{};   // a deferred post conv / expert sum of the old sequence must not run in the new one
@@ -2047,6 +2139,7 @@ std::vector<StateRegion> Inkling::state_regions() {
 // Keep each head's payload and its scale plane in independent prefix regions.
 std::vector<StateRegion> Inkling::seq_regions(int n) {
     std::vector<StateRegion> out;
+    if (o_.full_pages) throw std::runtime_error("raw contiguous history export disabled in paged experiment");
     if (kvq_ != 1 || n <= 0 || n > n_ctx()) return out;
     const size_t H = c_.n_head_kv[0], D = c_.head_dim;
     for (Visit & v : vis_) if (!v.swa) {
@@ -2567,9 +2660,16 @@ void Inkling::layer(int vi, const float * const * msgs) {
     // the conv states live in separate [3][C] slabs: k | v | attn out | ffn out
     // slots: the current slot's state; decode_batch: slot 0's, each kernel adds its column's slot (bs)
     float * cs = vs.conv.as<float>() + (bat_ ? 0 : (size_t) slot_ * convn_);
-    __half * kcache = (__half *) ((char *) vs.k.p + (bat_ ? 0 : slot_ * vs.kvb)), * vcache = (__half *) ((char *) vs.v.p + (bat_ ? 0 : slot_ * vs.kvb));
+    const bool mapped = vs.plane >= 0;
+    auto ptr = [&](DevBuf & private_buf, int plane) {
+        if (mapped) return (__half *)(slab_.as<uint8_t>() + plane * resident::Layout::plane_bytes);
+        return (__half *)(private_buf.as<uint8_t>() + (bat_ ? 0 : slot_ * vs.kvb));
+    };
+    auto * kcache = ptr(vs.k, vs.plane), * vcache = ptr(vs.v, vs.plane+1);
+    const resident::Page * map = mapped ? maps_.as<resident::Page>() +
+        (bat_ ? 0 : slot_ * (o_.n_ctx / resident::Layout::rows)) : nullptr;
     const DStepSlot * bs = bat_ ? step_.dev()->s : nullptr;
-    const int64_t kvs = (int64_t) (vs.kvb / 2);
+    const int64_t kvs = mapped ? 0 : (int64_t) (vs.kvb / 2);
     float * sk = cs, * sv = cs + 3 * CK, * sa = cs + 6 * CK, * sf = cs + 6 * CK + 3 * E;
     const int pos0 = n_past_;
     const int ext = vs.swa ? c.n_swa : c.rel_extent;
@@ -2584,16 +2684,16 @@ void Inkling::layer(int vi, const float * const * msgs) {
         kkv<<<dim3(qr_blocks, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs);
+            tbl_.as<float>(), H, bs, (int64_t) convn_, kvs, map);
     } else if (bat_) {   // decode_batch: a block a (kv head, K or V) and column
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
                                               dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, nullptr, bs,
-                                              (int64_t) convn_, kvs);
+                                              (int64_t) convn_, kvs, map);
     } else if (T > 1) {   // prefill: the tokens in parallel, then the state shifts
         auto * kkv = kvq_ ? k_kv_n<true> : k_kv_n<false>;
         kkv<<<dim3(2 * HK, T), 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
-                                              dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows);
+                                              dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, map);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(kc_.as<float>(), T, sk, CK);
         k_conv_shift<<<nb(CK), 256, 0, st_>>>(vc_.as<float>(), T, sv, CK);
     } else if (fz) {
@@ -2601,11 +2701,11 @@ void Inkling::layer(int vi, const float * const * msgs) {
         kkv<<<qr_blocks, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK,
             dk, dv, cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, q, V(p + "attn_q_clip.weight"), rr,
             V(p + "attn_rel_clip.weight"), c.rel_length, c.rel_clip, vs.swa ? nullptr : taus_.as<float>(), V(p + "attn_rel_bias.weight"), ext,
-            tbl_.as<float>(), H, nullptr, 0, 0);
+            tbl_.as<float>(), H, nullptr, 0, 0, map);
     } else {
         auto * kkv = kvq_ ? k_kv<true> : k_kv<false>;
         kkv<<<2 * HK, 128, 0, st_>>>(kc_.as<float>(), vc_.as<float>(), V(p + "attn_k_conv.weight"), V(p + "attn_v_conv.weight"), sk, sv, HK, dk, dv,
-                                     cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, nullptr, 0, 0);
+                                     cscale, c.qk_clip, c.eps, kcache, vcache, pos0, ring, vs.kv_rows, T, dpos_, nullptr, 0, 0, map);
     }
     // G9_INK_RTBL (default 1): prefill, the table by k_rtbl (k_qr's sums, 8 tokens a block); 0: k_qr's table
     static const bool rtb = !getenv("G9_INK_RTBL") || atoi(getenv("G9_INK_RTBL")) != 0;
@@ -2649,17 +2749,17 @@ void Inkling::layer(int vi, const float * const * msgs) {
                 vs.kv_rows, tbl_.as<float>(), ext, sc, sink_.as<float>(), gate_.as<float>(), att_.as<float>(), nullptr, apart_.as<float>(),
                 (unsigned *) acnt_.p, nullptr, bs, kvs, dlo);
         if (sp_ok)
-            attn_kernel<true>(kvq_, true, full_q8)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+            attn_kernel<true>(kvq_, true, full_q8, mapped)<<<dim3(H, T, att_sp_), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
                 vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
-                apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
-        attn_kernel<false>(kvq_, true)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
+                apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo, map);
+        attn_kernel<false>(kvq_, true, false, mapped)<<<dim3(H, T, 1), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring,
             vs.kv_rows, tbl_.as<float>(), ext, sink_.as<float>(), sc, gate_.as<float>(), att_.as<float>(), nullptr, nullptr, att_smin_,
-            apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo);
+            apart_.as<float>(), (unsigned *) acnt_.p, bs, kvs, dlo, slo, map);
     } else {
-    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true, full_q8) : attn_kernel<false>(kvq_, T == 1);
+    auto * katt = nsp > 1 ? attn_kernel<true>(kvq_, true, full_q8, mapped) : attn_kernel<false>(kvq_, T == 1, false, mapped);
     katt<<<dim3(H, T, nsp), 256, 0, st_>>>(q, kcache, vcache, HK, H / HK, pos0, vs.swa ? c.n_swa : 0, ring, vs.kv_rows,
                                         tbl_.as<float>(), ext, sink_.as<float>(), 1.0f / sqrtf((float) D), gate_.as<float>(), att_.as<float>(), dpos_,
-                                        aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
+                                        aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0, map);
     }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
@@ -2690,6 +2790,7 @@ const float * Inkling::forward(const int * toks, int nt, bool all) {
     const InklingConfig & c = c_;
     const int E = c.n_embd;
     if (nt < 1 || nt > T_) throw std::runtime_error("inkling: forward of 1 .. n_ubatch tokens");
+    check_pages(slot_,n_past_,nt);
     if (n_past_ + nt > o_.n_ctx) throw std::runtime_error("inkling: context full");
     // decode: one graph launch (dgraph.h, captured on the first decode of each variant). G9_GRAPH=0 (all engines) or
     // G9_INK_GRAPH=0: the kernels one by one (A/B)
@@ -2774,6 +2875,7 @@ const float * Inkling::decode_batch(const int * slots, const int * toks, int B) 
         if (slots[b] < 0 || slots[b] >= S_) throw std::runtime_error("inkling: slot out of range");
         for (int a = 0; a < b; ++a) if (slots[a] == slots[b]) throw std::runtime_error("inkling: decode_batch slots must differ");
         pos[b] = npast_[slots[b]];
+        check_pages(slots[b],pos[b],1);
         if (pos[b] + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
     }
     step_.set_n(st_, B, toks, pos, slots);
@@ -2830,6 +2932,7 @@ void Inkling::topk_rows(int B, int K, int32_t * ids, float * vals) {
 
 void Inkling::decode_next() {
     if (!chain_) throw std::runtime_error("inkling: decode_next needs the greedy chain");
+    check_pages(slot_,n_past_,1);
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("inkling: context full");
     launch_decode();
     n_past_ += 1;
@@ -2874,6 +2977,7 @@ bool Inkling::read_visits(Reader & x, const int * tokens, int n, int ms) {
     const auto & c = c_;
     const size_t E = c.n_embd, bytes = n * E * sizeof(float);
     const int span = c.loop_end - c.loop_start;
+    check_pages(slot_,n_past_,n);
     if (n < 8 || n > T_ || n_past_ + n > n_ctx() || span <= 0 || bat_ || dpos_ || img_rows_)
         throw std::runtime_error("invalid sliced prefill");
     nt_ = n; all_ = false; asplit_ = dsl_ = false;

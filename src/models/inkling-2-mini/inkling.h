@@ -13,6 +13,7 @@
 #include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "../../../experiments/resident/resident.h"
 
 namespace g9 {
 
@@ -26,6 +27,7 @@ struct InkOptions {
     // independent sequences (1 .. 8), each with its own conv states and KV cache of n_ctx rows (use_slot); decode_batch
     // decodes up to 8 of them in one step
     int n_slots = 1;
+    unsigned full_pages = 0; // experimental q8 full attention only, supplied by the residency lab
 };
 
 // G9_INK_KV=q8_0: the q8_0 KV cache without --kv (g9-kld, scripts); read by the constructor and fit_ink
@@ -52,6 +54,8 @@ public:
     void original_span(int n) { original_span_ = n; }
     int n_ubatch() const { return T_; }
     int n_past() const { return n_past_; }
+    // Invoke only with reserved physical states, while the Pool ticket is pinned.
+    void bind_pages(const resident::Pool::View & dest, const resident::Pool::View * src = nullptr);
     void reset();                                          // empty sequence: conv state zero, KV length 0
     std::vector<StateRegion> seq_regions(int n);          // full-attention rows in the selected slot (q8)
     std::vector<StateRegion> state_regions();              // what a rewind needs (CheckpointStore): conv states, SWA rings
@@ -97,6 +101,7 @@ public:
 
 private:
     struct Visit {            // a layer evaluation: its block's weights, its own state
+        int plane = -1;
         int block = 0;
         bool swa = false;
         int kv_rows = 0;      // ring of n_swa + n_ubatch rows (swa) or n_ctx rows
@@ -105,6 +110,9 @@ private:
         DevBuf conv;          // fp32 [3 taps][k | v | attn out | ffn out channels]
         size_t kvb = 0;       // bytes of one slot's K (or V); slot s at s kvb (conv: s convn_ floats)
     };
+    DevBuf slab_, maps_;
+    int page_limit_[8] = {}, sealed_[8] = {};
+    void check_pages(int s, int pos, int count) const;
     int S_ = 1, slot_ = 0;     // slots, the current one
     std::vector<int> npast_;  // each slot's n_past (npast_[slot_] stale while slot_ is current: n_past_)
     size_t convn_ = 0;        // floats of one slot's conv state (every visit the same)
