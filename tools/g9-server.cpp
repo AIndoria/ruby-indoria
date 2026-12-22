@@ -3138,7 +3138,31 @@ private:
         }
     }
 
-    void drive(const std::vector<int> & act) {
+    // Optional experiment: reserve state for more conversations than we
+    // decode per round. Both the normal loop and archive yields pass here.
+    // Advance by selected physical slot, even when membership changes.
+    const int writer_cap_ = getenv("G9_INK_WRITERS") ? atoi(getenv("G9_INK_WRITERS")) : 0;
+    int next_writer_ = 0;
+    void drive(const std::vector<int> & ready) {
+        if (writer_cap_ <= 0 || (int) ready.size() <= writer_cap_) {
+            drive_batch(ready);
+            return;
+        }
+        // Both callers enumerate ready slots in ascending order. Keep the
+        // usual column order inside the batch. Unselected slots retain y,
+        // their sampler, their checkpoints and their entire device state.
+        auto start = std::lower_bound(ready.begin(), ready.end(), next_writer_);
+        std::vector<int> batch;
+        for (int i = 0; i < writer_cap_; ++i) {
+            if (start == ready.end()) start = ready.begin();
+            batch.push_back(*start++);
+        }
+        next_writer_ = (batch.back() + 1) % (int) S_.size();
+        std::sort(batch.begin(), batch.end());
+        drive_batch(batch);
+    }
+
+    void drive_batch(const std::vector<int> & act) {
         if (trace_) for (int s : act) trace("step",s,S_[s].cur.size(),act.size());
         try { step(act); }
         catch (const std::exception & e) {
