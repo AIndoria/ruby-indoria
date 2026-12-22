@@ -2,6 +2,7 @@
 // (QwenConfig::moe): the same blocks with layer_moe as the FFN.
 // Blocks (attention, gated delta net, MLP, MTP) are separate functions so a new release can reuse what matches.
 #pragma once
+#include "row_split.h"
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -302,6 +303,7 @@ private:
     // per layer state
     void pool_bind(int split);
     int split_at_=0;
+    qwen_rows::Recent recent_split_;
     std::vector<DevBuf> pool_k_,pool_v_,pool_raw_,pool_key_;
     std::vector<DevBuf> kv_k_, kv_v_;      // f16 [n_ctx][n_head_kv][head_dim], attention layers
     std::vector<DevBuf> ssm_, conv_;       // fp32 [v_heads][128][128], [conv_dim][kernel-1], recurrent layers

@@ -4070,10 +4070,20 @@ bool Qwen35::reserve_rows(int want0, int want1, size_t &moved) {
     moved=0;
     if(!o_.row_pool || want0<0 || want1<0 || want0>o_.n_ctx || want1>o_.n_ctx) return false;
     int a=std::max(st_np(0),want0), b=std::max(st_np(1),want1);
-    constexpr int grain=1024;
+    constexpr int grain=qwen_rows::k;
     int low=(a+grain-1)/grain*grain, high=o_.n_ctx-(b+grain-1)/grain*grain;
     if(low>high)return false;
-    const int next=std::clamp(split_at_,low,high);
+    using qwen_rows::Placement;
+    static const Placement mode=[] {
+        const char *p=std::getenv("G9_QWEN_POOL_PLACEMENT");
+        if (!p || !*p || !std::strcmp(p,"nearest")) return Placement::nearest;
+        if (!std::strcmp(p,"midpoint")) return Placement::midpoint;
+        if (!std::strcmp(p,"far")) return Placement::far;
+        if (!std::strcmp(p,"recent")) return Placement::recent;
+        if (!std::strcmp(p,"step16")) return Placement::step16;
+        throw std::invalid_argument("unknown Qwen pool placement");
+    }();
+    const int next=qwen_rows::place(split_at_,low,high,mode,recent_split_);
     if(next==split_at_)return true;
     const int saved=slot_;
     G9_CK(hipDeviceSynchronize());
