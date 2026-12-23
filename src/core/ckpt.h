@@ -120,13 +120,13 @@ public:
     // keep tokens[0, n) with the rows [0, n) of `rows` (n = the longest point) and the points' states; an entry this one
     // extends is dropped. False when it does not fit the budget (nothing kept then).
     bool put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts, hipStream_t s,
-             const std::vector<StateRegion> & live = {}, int protect = -1, const std::function<bool()> & progress = {});
+             const std::vector<StateRegion> & live = {}, int protect = -1, const std::function<bool()> & progress = {}, bool paged = false);
     // the longest point n <= max_n whose tokens are a prefix of T (0: none); `ref` names it for load
     struct Ref { int entry = -1; int point = -1; };
     size_t find(const std::vector<int32_t> & T, size_t max_n, Ref & ref) const;
     // the point's state into `state` and rows [0, n) into `rows` (seq regions for n, the same order as put's)
     void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s,
-              const std::function<void(size_t)> & earlier = {}, bool consume = false);
+              const std::function<void(size_t)> & earlier = {}, bool consume = false, bool paged = false);
     size_t bytes_used() const { return used_; }
     size_t pinned_bytes() const { return pinned_; }
     // Only before first use. Pin up to the configured budget and prohibit later growth.
@@ -139,6 +139,7 @@ private:
         int id;
         std::vector<int32_t> tokens;
         uint64_t hash;                       // FNV-1a of the first min(tokens, 64) ids: a quick reject
+        bool paged = false;
         std::vector<size_t> row_off;         // where each row region starts in `rows`
         Chunks rows;
         std::vector<std::pair<size_t, Chunks>> pts;

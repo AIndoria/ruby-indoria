@@ -2157,9 +2157,29 @@ std::vector<StateRegion> Inkling::state_regions() {
 
 // Heads are separated by the full context stride even for short conversations.
 // Keep each head's payload and its scale plane in independent prefix regions.
-std::vector<StateRegion> Inkling::seq_regions(int n) {
+std::vector<StateRegion> Inkling::seq_regions(int n, const std::vector<resident::Page> *pages) {
     std::vector<StateRegion> out;
-    if (o_.full_pages) throw std::runtime_error("raw contiguous history export disabled in paged experiment");
+    if (o_.full_pages) {
+        using L=resident::Layout;
+        if (!pages || n<=0 || n>page_limit_[slot_] || sealed_[slot_] ||
+            pages->size() < (n+L::rows-1)/L::rows)
+            throw std::runtime_error("invalid private paged snapshot");
+        // Page-major order makes an earlier cut a prefix of these regions.
+        // Describe just the initialized part of every head, including scales.
+        auto *base=slab_.as<uint8_t>();
+        for (int pos=0; pos<n; pos+=L::rows) {
+            const auto page=pages->at(pos/L::rows);
+            if (page>=o_.full_pages) throw std::runtime_error("invalid physical page");
+            const size_t live=std::min<unsigned>(n-pos,L::rows);
+            for (unsigned plane=0;plane<16;plane++)
+                for (bool scale : {false,true})
+                    for (unsigned h=0;h<L::heads;h++) {
+                        auto row=L::at(page,plane,h,0);
+                        out.push_back({base+(scale?row.scale:row.code),live*(scale?L::scales:L::width)});
+                    }
+        }
+        return out;
+    }
     if (kvq_ != 1 || n <= 0 || n > n_ctx()) return out;
     const size_t H = c_.n_head_kv[0], D = c_.head_dim;
     for (Visit & v : vis_) if (!v.swa) {

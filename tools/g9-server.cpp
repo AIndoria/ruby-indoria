@@ -2674,8 +2674,8 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (const char *v=getenv("G9_INK_POOL_PAGES")) {
             const int pages=atoi(v);
-            if (!kv_q8 || chat_resume_mb || n_ctx%256 || pages<o.n_slots || pages>o.n_slots*(n_ctx/256))
-                throw std::runtime_error("page lab requires aligned device q8 slots without contiguous archive");
+            if (!kv_q8 || n_ctx%256 || pages<o.n_slots || pages>o.n_slots*(n_ctx/256))
+                throw std::runtime_error("page pool requires aligned device q8 slots");
             o.full_pages=pages;
         }
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
@@ -2854,7 +2854,7 @@ private:
                 };
                 std::function<bool()> poll;
                 if (target_ms_) poll = progress;
-                bool saved = archive_->put(S.cur, m.seq_regions((int)pts.front().n), pts, st, {}, incoming.entry, poll);
+                bool saved = archive_->put(S.cur, m.seq_regions((int)pts.front().n, tables_.empty()?nullptr:&tables_[s]), pts, st, {}, incoming.entry, poll, !tables_.empty());
                 if (saved && target_ms_) {
                     trace("saved",s,pts.front().n,0,std::chrono::duration<double,std::milli>(clk::now()-mark).count());
                     if (incoming.entry >= 0) progress();
@@ -2873,13 +2873,13 @@ private:
         const size_t have = (L == S.cur.size() && L < T.size()) ? L
             : S.ck->longest({T.begin(),T.begin()+std::min(L,T.size()-1)});
         if (n <= have) return;
-        auto rows = m.seq_regions((int)n);
+        auto rows = m.seq_regions((int)n, tables_.empty()?nullptr:&tables_[s]);
         if (rows.empty()) return;
         const auto t = clk::now();
         S.ck->clear();
         archive_->load(ref, rows, m.state_regions(), st, [&](size_t cut) {
             S.ck->save({T.begin(), T.begin()+cut}, st, {}, true);
-        }, true);
+        }, true, !tables_.empty());
         m.set_n_past((int)n);
         S.cur_imgs.clear();
         S.cur.assign(T.begin(),T.begin()+n);
@@ -3586,7 +3586,7 @@ int main(int argc, char ** argv) {
             if (const char *v=getenv("G9_INK_POOL_PAGES")) {
                 const int pages=atoi(v);
                 using L=resident::Layout;
-                if (!ctx_given || n_slots<2 || !kv_q8 || chat_resume_mb || n_ctx%L::rows ||
+                if (!ctx_given || n_slots<2 || !kv_q8 || n_ctx%L::rows ||
                     pages<n_slots || size_t(pages)>size_t(n_slots)*n_ctx/L::rows ||
                     fit.per_token*L::rows!=L::page_bytes)
                     throw std::runtime_error("invalid Inkling page pool or context");

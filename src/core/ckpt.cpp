@@ -302,7 +302,7 @@ void ConvArchive::copy_back(const Chunks & c, size_t off, void * dst, size_t byt
 }
 
 bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts, hipStream_t s,
-                      const std::vector<StateRegion> & live, int protect, const std::function<bool()> & progress) {
+                      const std::vector<StateRegion> & live, int protect, const std::function<bool()> & progress, bool paged) {
     size_t n = 0;
     for (auto & p : pts) n = std::max(n, p.n);
     if (!n || n > tokens.size() || rows.empty()) return false;
@@ -382,13 +382,22 @@ bool ConvArchive::put(const std::vector<int32_t> & tokens, const std::vector<Sta
     e.tokens.assign(tokens.begin(), tokens.begin() + n);
     e.hash = fnv64(e.tokens.data(), std::min(n, HASH_N));
     rb = 0;
+    e.paged=paged;
     for (auto & r : rows) { e.row_off.push_back(rb); rb += r.bytes; }
     auto fail = [&] { give(e.rows); for (auto & p : e.pts) give(p.second); return false; };
     if (!take(rb, e.rows)) return fail();
     // a region with its own stream (a layer split's far card) is copied on that stream
     auto sync_all = [&] { G9_CK(hipStreamSynchronize(s)); for (auto & r : rows) if (r.s) G9_CK(hipStreamSynchronize(r.s));
                           for (auto & r : live) if (r.s) G9_CK(hipStreamSynchronize(r.s)); };
-    for (size_t i = 0; i < rows.size(); ++i) copy(e.rows, e.row_off[i], rows[i].dev, rows[i].bytes, hipMemcpyDeviceToHost, rows[i].s ? rows[i].s : s);
+    for (size_t i=0;i<rows.size();) {
+        const auto first=i++;
+        size_t len=rows[first].bytes;
+        // Paged regions share one slab and one stream. Coalesce complete
+        // planes, preserving offsets for restores at earlier checkpoints.
+        while (paged && i<rows.size() && static_cast<char*>(rows[first].dev)+len==rows[i].dev)
+            len+=rows[i++].bytes;
+        copy(e.rows,e.row_off[first],rows[first].dev,len,hipMemcpyDeviceToHost,rows[first].s?rows[first].s:s);
+    }
     for (auto & p : pts) {
         e.pts.emplace_back(p.n, Chunks{});
         if (!take(per_, e.pts.back().second)) { sync_all(); return fail(); }
@@ -418,14 +427,22 @@ size_t ConvArchive::find(const std::vector<int32_t> & T, size_t max_n, Ref & ref
 }
 
 void ConvArchive::load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s,
-              const std::function<void(size_t)> & earlier, bool consume) {
+              const std::function<void(size_t)> & earlier, bool consume, bool paged) {
     auto it = std::find_if(items_.begin(), items_.end(), [&](const Entry & e) { return e.id == ref.entry; });
-    if (it == items_.end() || ref.point < 0 || ref.point >= (int) it->pts.size() || rows.size() != it->row_off.size())
+    if (it == items_.end() || ref.point < 0 || ref.point >= (int) it->pts.size() || it->paged != paged ||
+        (paged ? rows.empty() || rows.size() > it->row_off.size() : rows.size() != it->row_off.size()))
         throw std::runtime_error("chat resume: archive entry gone");
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const size_t room = (i + 1 < rows.size() ? it->row_off[i + 1] : it->rows.bytes) - it->row_off[i];
-        if (rows[i].bytes > room) throw std::runtime_error("chat resume: rows past the kept ones");
-        copy_back(it->rows, it->row_off[i], rows[i].dev, rows[i].bytes, rows[i].s ? rows[i].s : s);
+    for (size_t i=0;i<rows.size();++i) {
+        const size_t end=i+1<it->row_off.size()?it->row_off[i+1]:it->rows.bytes;
+        if (rows[i].bytes > end-it->row_off[i]) throw std::runtime_error("chat resume: rows past the kept ones");
+    }
+    for (size_t i=0;i<rows.size();) {
+        const auto first=i++;
+        size_t len=rows[first].bytes;
+        while (paged && i<rows.size() && it->row_off[first]+len==it->row_off[i] &&
+               static_cast<char*>(rows[first].dev)+len==rows[i].dev)
+            len+=rows[i++].bytes;
+        copy_back(it->rows,it->row_off[first],rows[first].dev,len,rows[first].s?rows[first].s:s);
     }
     // Restore a sibling cut only from this same snapshot's KV lineage.
     if (earlier) for (const auto & point : it->pts) if (point.first < it->pts[ref.point].first) {
