@@ -1649,7 +1649,6 @@ private:
         return true;
     }
     void admit() {
-        if (elastic && (S_[0].reading || S_[1].reading)) return;
         std::lock_guard<std::mutex> lk(qm_);
         while (!q_.empty()) {
             if (second_ctx) {
@@ -1681,6 +1680,12 @@ private:
             if (best < 0) break;
             if (elastic) {
                 const Job &j=*q_.front();
+                // A reader can be changing cur on another stream/thread.
+                // Admit a short neighbor directly against its existing grant.
+                // A resize stays queued until both readers have yielded control.
+                if (S_[0].reading || S_[1].reading) {
+                    if (need_rows(j)>S_[best].cap) break;
+                } else {
                 // With two cold slots and two queued requests, anchor the larger one.
                 // A matching checkpoint always has priority over expected size.
                 if (!bl && !S_[0].job && !S_[1].job && S_[0].cur.empty() && S_[1].cur.empty())
@@ -1698,13 +1703,14 @@ private:
                         continue;
                     }
                 }
+                }
             }
             Slot & S = S_[best];
             S.need = T.size() - bl;
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
-                    if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
+                    if (s == rd_slot_ && (elastic || rd_skip_)) continue;   // the reader thread may be assigning its cur
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                     if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
@@ -1815,7 +1821,9 @@ private:
     // so together they do more than in turns. While others decode its kernels stay on G9_READ_CUS CUs (they would starve
     // decode's small ones), else they get the whole card. The chunks, so the arithmetic, are the same either way.
     void open_reader(QwenOptions o) {
-        if (elastic) return; // the separate reader borrows KV addresses
+        // A detached reader borrows a view. Only the owning instance may
+        // rebind it, and only after collect() returns the loan.
+        o.row_pool = false;
         rd_cus_ = getenv("G9_READ_CUS") ? std::max(8, atoi(getenv("G9_READ_CUS"))) : 40;
         if (sched_ && S_.size() >= 2 && (m_->split() || m_->tsplit())) {
             fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it on a split across cards%s)\n",

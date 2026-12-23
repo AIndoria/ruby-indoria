@@ -2853,21 +2853,24 @@ void Qwen35::swap_state(SlotState & S) {
 }
 
 void Qwen35::lend(int s, Qwen35 & r) {
-    if(o_.row_pool) throw std::logic_error("a lent reader cannot move its KV");
+    if (pool_loan_ >= 0) throw std::logic_error("pool reader already active");
     if (s == slot_ || s < 0 || s >= (int) park_.size() || last_n_ || split_ || ts_ || comm_ || !r.o_.reader) throw std::runtime_error("qwen35: lend");
     SlotState & S = park_[s];
     std::swap(S.cl, r.cl_);     // the commit table names an instance's forward_n buffers: r keeps its own
     r.swap_state(S);
+    if (o_.row_pool) pool_loan_=s;
     r.lent_ctx_ = o_.second_ctx ? slot_ctx(s) : 0;
     r.build_commit_table(r.ssm_, r.conv_, r.cl_);
     r.kstep_ = kstep_; r.last_n_ = 0; r.q8_src_ = nullptr;
 }
 
 void Qwen35::take_back(int s, Qwen35 & r) {
+    if (o_.row_pool && pool_loan_ != s) throw std::logic_error("wrong pool loan");
     SlotState & S = park_[s];
     std::swap(S.cl, r.cl_);
     r.swap_state(S);
     r.lent_ctx_ = 0;
+    pool_loan_=-1;
     kstep_ = std::max(kstep_, r.kstep_);   // the lent slot's block stamps stay in the past
 }
 
@@ -4069,6 +4072,9 @@ void Qwen35::pool_bind(int split) {
 bool Qwen35::reserve_rows(int want0, int want1, size_t &moved) {
     moved=0;
     if(!o_.row_pool || want0<0 || want1<0 || want0>o_.n_ctx || want1>o_.n_ctx) return false;
+    // The parked state now contains the reader's scratch. Never consult
+    // its n_past or rebind its buffers until the stream has been collected.
+    if (pool_loan_ >= 0) return want0<=slot_ctx(0) && want1<=slot_ctx(1);
     int a=std::max(st_np(0),want0), b=std::max(st_np(1),want1);
     constexpr int grain=qwen_rows::k;
     int low=(a+grain-1)/grain*grain, high=o_.n_ctx-(b+grain-1)/grain*grain;
