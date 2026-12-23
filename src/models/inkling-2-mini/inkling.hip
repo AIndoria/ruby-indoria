@@ -560,7 +560,7 @@ __global__ void k_mv_f32(const float * __restrict__ W, const float * __restrict_
 // the same, a block a row (long rows: the router, the control down projections)
 // One weight row for all active router columns. Keep strided_dot's nine products
 // and the four wave sums in their single-column order.
-template<int B, bool Tiled=false>
+template<int B, bool Tiled=false, int Tail=B>
 __global__ void k_router_cols(const float * __restrict__ W, const float * __restrict__ x, float * __restrict__ y, int N) {
     __shared__ float sh[B][4];
     constexpr int E = 2304;
@@ -575,7 +575,8 @@ __global__ void k_router_cols(const float * __restrict__ W, const float * __rest
     for (int j = 0; j < 9; ++j) {
         const int k = j * 256 + t;
 #pragma unroll
-        for (int b = 0; b < B; ++b) a[b] += w[k] * x[b * E + k];
+        for (int b = 0; b < B; ++b)
+            if (b<Tail || blockIdx.y==0) a[b] += w[k] * x[b * E + k];
     }
 #pragma unroll
     for (int b = 0; b < B; ++b) {
@@ -583,7 +584,7 @@ __global__ void k_router_cols(const float * __restrict__ W, const float * __rest
         if ((t & 63) == 0) sh[b][t >> 6] = v;
     }
     __syncthreads();
-    if (t < B) {
+    if (t < B && (t<Tail || blockIdx.y==0)) {
         float s = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) s += sh[t][j];
@@ -2246,10 +2247,17 @@ void Inkling::mvd(const float * W, int K, int N, const float * x, float * out) {
     // G9_INK_F32G (default 1): 32+ tokens through k_gemm_f32 (changes the sums: KLD-gated); 0: k_mv_f32_blk8
     static const bool gm = !getenv("G9_INK_F32G") || atoi(getenv("G9_INK_F32G")) != 0;
     if (bat_) {   // decode_batch: decode's kernels, a column each (blockIdx.y)
-        // Compare widths at eight writers without changing the original
-        // one-to-four path. Each workgroup still reduces in the same order.
+        // Split 5..8 writers into two blocks per row. For odd widths the
+        // second block never reads or stores a nonexistent column.
+        static const int min_rows=getenv("G9_INK_TILE_MIN") ? atoi(getenv("G9_INK_TILE_MIN")) : 0;
         static const int cols = getenv("G9_INK_F32_COLS") ? atoi(getenv("G9_INK_F32_COLS")) : 0;
-        if (K == 2304 && nt_ == 8) {
+        if (K == 2304 && cols == 4 && N >= min_rows && nt_>=5 && nt_<=7) {
+            if (nt_==5) k_router_cols<3,true,2><<<dim3(N,2),256,0,st_>>>(W,x,out,N);
+            if (nt_==6) k_router_cols<3,true><<<dim3(N,2),256,0,st_>>>(W,x,out,N);
+            if (nt_==7) k_router_cols<4,true,3><<<dim3(N,2),256,0,st_>>>(W,x,out,N);
+            return;
+        }
+        if (K == 2304 && nt_ == 8 && N >= min_rows) {
             if (cols == 2) { k_router_cols<2,true><<<dim3(N,4),256,0,st_>>>(W,x,out,N); return; }
             if (cols == 4) { k_router_cols<4,true><<<dim3(N,2),256,0,st_>>>(W,x,out,N); return; }
             if (cols == 8) { k_router_cols<8><<<N,256,0,st_>>>(W,x,out,N); return; }
