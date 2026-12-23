@@ -44,6 +44,14 @@ cmake --build build --target g9-server g9-inkbatch-test g9-resident g9-pool-lab
 
 This is a local research build. There is no downstream release image. Upstream performance tables describe upstream builds.
 
+## Try four workers on one report
+
+The [resident services branch](https://github.com/AIndoria/ruby-indoria/tree/experimental/resident-services-221) adds an experimental HTTP interface for investigators that start with the same evidence. Switch to that branch before building the server. The [setup instructions](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/docs/indoria-context.md#shared-inkling-workers) and [Python example](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/examples/shared_workers.py) show how one authenticated client can prepare a report, fork four private assignments, collect answers and retire the handles.
+
+On an MI60, each worker reused 1,043 prompt tokens. Four full pages stayed shared, with the last 19 tokens copied into each private tail. All four workers found their assigned code words after the parent retired. This short, synthetic example tests ownership and reuse. It grants no tool permissions.
+
+That branch also supports archiving ordinary paged Inkling histories and letting a Qwen reader finish before moving its cache. The table below describes `main`. For kernel experiments, see [expert grouping against upstream](https://github.com/G0ldd1/ruby-gfx906/pull/77) and [five through eight writers](https://github.com/AIndoria/ruby-indoria/tree/experimental/odd-columns-221).
+
 ## What the experiments change
 
 | Scope | Selection | Effect |
