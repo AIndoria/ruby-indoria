@@ -53,7 +53,7 @@ This is a local research build. There is no downstream release image. Upstream p
 | Inkling representation | `G9_INK_NV4=1` | Recode supported expert weights at load time. The GGUF stays unchanged. |
 | Inkling history | `G9_INK_POOL_PAGES=1792` | Share a budget of 458,752 full-attention positions between resident requests in 256-token units. `--ctx` still caps each request. |
 | Inkling scheduling | `G9_INK_WRITERS=4` with seven slots | Rotate up to four eligible writers while keeping seven histories resident. Quick edits and checkpoint trimming have independent switches, `G9_INK_QUICK_EDIT=1` and `G9_INK_TRIM=1`. |
-| Qwen4 history | `G9_QWEN_POOL=1` with `--ctx 262144 --slots 2 --mtp 2 --kv q8_0` | Interpret context as a combined budget. The server reserves room for generation before moving the boundary. No host archive, static split or detached reader in this mode. |
+| Qwen4 history | `G9_QWEN_POOL=1` with `--ctx 262144 --slots 2 --mtp 2 --kv q8_0` | Interpret context as a combined budget. The server reserves room for generation before moving the boundary. With enough VRAM a detached reader pins the split until its stream is collected. Host archive and static split are excluded. |
 
 The two bounded loaders can fall back to pageable uploads on pin exhaustion. The pipeline overlaps packing with copies for eligible matrices. Large unsupported layouts may still require a full pageable scratch buffer. These switches govern the model upload path. Other allocations in HIP or the engine have independent policies.
 
@@ -61,4 +61,4 @@ The two bounded loaders can fall back to pageable uploads on pin exhaustion. The
 
 If one Qwen request reserves 163,840 positions, 98,304 remain for the other. Increasing the first reservation can move live rows of the second request. Its logical positions and model weights stay put. A conflicting live reservation can produce HTTP 409. Clients should wait or shorten their input before retrying.
 
-Inkling can instead add a page without moving neighboring histories. A common capacity budget alone does **not** imply that two HTTP requests share document contents. The standalone residency experiment can reference immutable prefix pages across model states. Private tails, sampling, recurrent state and any client permissions remain separate. See [context layout and worker design](docs/indoria-context.md).
+Inkling can instead add a page without moving neighboring histories. A common capacity budget alone does **not** imply that two HTTP requests share document contents. The [experimental worker API](docs/indoria-context.md#shared-inkling-workers) explicitly shares immutable prefix pages. Private paged histories also support host archival with `--edit-checkpoint --chat-resume MB`. Private tails, sampling, recurrent state and any client permissions remain separate. See [context layout and worker design](docs/indoria-context.md).

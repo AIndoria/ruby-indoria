@@ -26,13 +26,37 @@ A branch may share completed pages only under the same weights, adapters, runtim
 
 The current two-slot Qwen server uses movable, contiguous histories. The separate Inkling experiments use 256-token pages with independent ownership. Neither server can consume another model’s KV cache.
 
-## A proposed worker interface
+### A loan to a Qwen reader
 
-These are design notes for a client. No worker endpoint is exposed by this build.
+The optional detached reader borrows a slot’s existing buffers. While it works, a request fitting in the other slot’s current reservation may start. A resize waits until the reader synchronizes its stream and the scheduler takes the view back. At that point the engine recomputes the required live rows before moving the split. If the extra reader would not fit, Ruby falls back to reading in turns. `G9_OVERLAP=0` forces that control.
 
-1. **Prepare** a common system prompt, inert tool descriptions and evidence. Save a checkpoint at a committed position. Return an opaque handle scoped to the client and a monotonically increasing revision. Include whether a sampled token remains to be consumed.
-2. **Fork** at that exact handle and revision. Supply a private assignment, seed, token budget and priority. Check the total capacity before publishing any child. If it is unavailable, wait, do the work sequentially or choose a smaller budget.
-3. **Collect** results with assignment ID, revision and references into the evidence. Reject late or cancelled results even if the text has reverted to an earlier version. Reconcile contradictory claims before releasing a conclusion. Ask for missing evidence if needed.
-4. **Retire** logical handles immediately on cancellation. Release pages only after the last reader and outstanding device operation finish. Reusing a writer slot must never silently give a stale handle access to its next occupant.
+## Shared Inkling workers
 
-A worker receives no credentials or execution authority from its checkpoint. The orchestrator authenticates each request for action independently against the current assignment and permissions. A tool suggestion is data until that check succeeds.
+The opt-in endpoint serves a **single trusted orchestrator** on a dedicated server. It supports text evidence and greedy assignments. The server-wide key authenticates one shared trust domain. Keep it on a private loopback listener. No endpoint runs tools or passes credentials to a model.
+
+Set `MODEL` to an Inkling 2 Mini GGUF and `RUBY_KEY_FILE` to a private file containing a random API key. Export the latter in the client shell too.
+
+```sh
+G9_INK_WORKERS=1 G9_INK_POOL_PAGES=128 G9_INK_MS=250 \
+  build/bin/g9-server "$MODEL" --host 127.0.0.1 --port 8080 \
+    --api-key-file "$RUBY_KEY_FILE" --ctx 8192 --slots 5 --kv q8_0 --edit-checkpoint
+# In a second shell
+python3 examples/shared_workers.py
+```
+
+[The example](../examples/shared_workers.py) assigns one station to each of four workers and prints their answers. Every call is a JSON POST under `/experimental/workers/` with `X-API-Key` or bearer authentication. The feature is disabled by default.
+
+| Route | Body fields | Result |
+|---|---|---|
+| `prepare` | `evidence` | A 202 ticket with opaque `handle` and monotonic `revision`. Poll collect until prepared. |
+| `fork` | Parent ticket, `task`, optional `max_tokens` | A new 202 ticket. A queued fork can still fail if the parent retires or capacity runs out. |
+| `collect` | Ticket | 202 while pending. On success 200 with prefix size or final content, finish reason, reused tokens and shared page count. An unknown, obsolete or failed ticket returns 409. |
+| `retire` | Ticket | Invalidate the ticket and signal cancellation. Storage is reclaimed later on the engine thread. |
+
+The server renders evidence followed by an assignment delimiter. Preparation stops at a common token boundary before sampling. A fork checks all rendered prefix IDs and clones private recurrent and sliding state. Full 256-token pages are immutable, and the unfinished page is copied. An aligned prefix is shortened by one token so the root always retains a private page. Additional reply capacity is reserved before linking a child. Releasing a root leaves already cloned children intact. A queued child still waiting for the parent can be refused. The client decides which revisions to use.
+
+Results remain in memory until retired. Use a finally block to retire every ticket, including failed jobs. The prototype caps the registry at 32 tickets, reserves at least one runnable slot and accepts forks only from prepared roots. Replacing evidence requires a new prepare. The client must explicitly cancel any obsolete children. Handle lifetime ends at process exit. There is no cross-tenant isolation or automatic ticket expiry.
+
+### Host archival
+
+With q8 KV, `--edit-checkpoint` and `--chat-resume MB`, ordinary private paged conversations can be displaced. The archive stores used rows in logical page order, with offsets for each head’s codes and scales. This allows an earlier cut to end inside a formerly complete page. A restore resolves today’s physical addresses. Root handles and worker outputs remain outside the ordinary archive. A pinned root consumes a physical slot, and starting a worker can displace an idle cached conversation. Budget for CPU memory separately.
