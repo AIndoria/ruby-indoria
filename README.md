@@ -1,8 +1,8 @@
-# Ruby Indoria
+# ruby-indoria
 
-Ruby Indoria is an experimental downstream distribution of [Ruby for AMD gfx906](https://github.com/G0ldd1/ruby-gfx906) for concurrent, long-running inference. The work at Indoria Labs focuses on how an inference server can keep several conversations in memory, reuse computation and stay responsive while other clients read long documents.
+ruby-indoria is an experimental downstream distribution of [Ruby for AMD gfx906](https://github.com/G0ldd1/ruby-gfx906) for concurrent, long-running inference. The work at Indoria Labs focuses on how an inference server can keep several conversations in memory, reuse computation and stay responsive while other clients read long documents.
 
-**[AGPL-3.0-only](LICENSE)** · [MIT components and third-party notices](NOTICE.md) · [How to cite Ruby Indoria](CITATION.cff)
+**[AGPL-3.0-only](LICENSE)** · [MIT components and third-party notices](NOTICE.md) · [How to cite ruby-indoria](CITATION.cff)
 
 ## How changes reach a build
 
@@ -12,7 +12,7 @@ The diagram shows the relationship between the upstream project, the contributio
 flowchart TD
     U["Upstream Ruby · G0ldd1/ruby-gfx906"]
     F["Contribution fork · AIndoria/ruby-gfx906"]
-    D["Ruby Indoria · downstream integration"]
+    D["ruby-indoria · downstream integration"]
     P["Private experiments and engineering notes"]
     R["Public research · AIndoria/gfx906-research"]
     S["Inference servers and local installations"]
@@ -30,7 +30,7 @@ Use the [contribution fork](https://github.com/AIndoria/ruby-gfx906) to follow p
 
 ## Attribution
 
-G0ldd1 and the Ruby contributors developed the upstream engine. Abhishek "Abe" Indoria directs the downstream research at Indoria Labs, with AI assistance in implementation, analysis and review.
+G0ldd1 and the Ruby contributors developed the upstream engine. Abhishek "Abe" Indoria ([ORCID](https://orcid.org/0009-0006-6523-4248)) directs the downstream research at Indoria Labs, with AI assistance in implementation, analysis and review.
 
 Nequrim identified the multimodal prefix mismatch in [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54). Ruby 2.2.1 includes the shared tokenization fix, Inkling logit comparisons and aberthondeleo’s Qwen optimizations. The [upstream README](README.upstream.md), full Git history and [original MIT license](LICENSES/MIT.txt) are preserved here.
 

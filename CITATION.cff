@@ -1,20 +1,21 @@
 cff-version: 1.2.0
 type: software
-title: Ruby Indoria
+title: ruby-indoria
 message: >-
-  Cite Ruby Indoria by Abhishek "Abe" Indoria at Indoria Labs and include
+  Cite ruby-indoria by Abhishek "Abe" Indoria at Indoria Labs and include
   the release or commit you ran. Credit G0ldd1’s Ruby for the upstream engine.
 authors:
   - family-names: Indoria
     given-names: Abhishek
     alias: Abe
+    orcid: https://orcid.org/0009-0006-6523-4248
     affiliation: Indoria Labs
     website: https://github.com/AIndoria
 repository-code: https://github.com/AIndoria/ruby-indoria
 license: AGPL-3.0-only
 abstract: >-
   Experimental downstream of G0ldd1’s Ruby for concurrent inference on AMD
-  gfx906 GPUs. Ruby Indoria groups expert projections across writers, shares
+  gfx906 GPUs. ruby-indoria groups expert projections across writers, shares
   a history budget across conversations and lets prompt ingestion yield to
   interactive requests. See NOTICE.md for component licenses.
 keywords:
