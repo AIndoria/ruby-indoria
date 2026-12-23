@@ -1,5 +1,11 @@
 # Third-party code
 
+These components retain their own notices. See the [distribution terms](../NOTICE.md) for the combined engine.
+
+## Quartz
+
+The [Quartz MIT notice](quartz/LICENSE) covers code adapted from gfx906-quartz, including attention and mixer work in the Qwen4 implementation.
+
 ## llama.cpp
 
 `third_party/llama.cpp` is [llama.cpp](https://github.com/ggml-org/llama.cpp) at upstream commit `33a10e2`,
@@ -16,6 +22,8 @@ Local changes:
   `tojson(sort_keys=true)` for tools). The default keeps insertion order, as upstream.
 - `src/llama-vocab.cpp`: the `qwen4` pre-tokenizer (Qwen4-35B-A3B), mapped as upstream 15dd330 maps it: the
   `qwen35` regex with `ignore_merges`.
+
+The [legacy MiniCPM-V converter](llama.cpp/tools/mtmd/legacy-models/minicpmv-convert-image-encoder-to-gguf.py) carries a separate [Apache-2.0 license](../LICENSES/Apache-2.0.txt) and credits Google AI and the HuggingFace team.
 
 ## Libraries vendored by llama.cpp
 

@@ -5,7 +5,7 @@
 # The base image is a community ROCm 7.14 build that still ships gfx906 kernels (official ROCm has dropped
 # gfx906). The host only needs the amdgpu kernel driver, which every recent Linux kernel has; no ROCm install.
 #
-# Prebuilt (CPU parts for any x86-64 CPU with AVX): docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+# The upstream image does not include Ruby Indoria changes.
 # Build (on the machine that will run it; the CPU side is compiled for this CPU):
 #   docker build -t ruby .
 #
@@ -32,13 +32,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ccache \
 FROM toolchain
 ARG RUBY_PORTABLE=OFF
 ARG BUILD_JOBS=
-LABEL org.opencontainers.image.source="https://github.com/G0ldd1/ruby-gfx906" \
-      org.opencontainers.image.description="Ruby: LLM inference engine for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
-      org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.source="https://github.com/AIndoria/ruby-indoria" \
+      org.opencontainers.image.description="Ruby Indoria, a downstream of Ruby for AMD gfx906 GPUs (MI50, MI60, Radeon VII)" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 # ffmpeg / ffprobe: video input (docs/video.md; llama.cpp mtmd decodes video through them)
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/ruby
-COPY CMakeLists.txt ./
+COPY CMakeLists.txt LICENSE NOTICE.md CITATION.cff ./
+COPY LICENSES LICENSES
+COPY experiments/resident/resident.h experiments/resident/page.h experiments/resident/
 COPY third_party third_party
 COPY src src
 COPY tools tools

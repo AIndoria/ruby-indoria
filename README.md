@@ -2,6 +2,8 @@
 
 Ruby Indoria is an experimental downstream distribution of [Ruby for AMD gfx906](https://github.com/G0ldd1/ruby-gfx906) for concurrent, long-running inference. The work at Indoria Labs focuses on how an inference server can keep several conversations in memory, reuse computation and stay responsive while other clients read long documents.
 
+**[AGPL-3.0-only](LICENSE)** · [MIT components and third-party notices](NOTICE.md) · [How to cite Ruby Indoria](CITATION.cff)
+
 ## How changes reach a build
 
 The diagram shows the relationship between the upstream project, the contribution fork and downstream builds. A change can ship downstream while its upstream review is still open.
@@ -28,9 +30,11 @@ Use the [contribution fork](https://github.com/AIndoria/ruby-gfx906) to follow p
 
 ## Attribution
 
-G0ldd1 and the Ruby contributors developed the upstream engine. Abe Indoria directs the downstream research at Indoria Labs, with AI assistance in implementation, analysis and review.
+G0ldd1 and the Ruby contributors developed the upstream engine. Abhishek "Abe" Indoria directs the downstream research at Indoria Labs, with AI assistance in implementation, analysis and review.
 
-Nequrim identified the multimodal prefix mismatch in [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54). Ruby 2.2.1 includes the shared tokenization fix, Inkling logit comparisons and aberthondeleo’s Qwen optimizations. The [upstream README](README.upstream.md), full Git history and [MIT license](LICENSE) are preserved here.
+Nequrim identified the multimodal prefix mismatch in [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54). Ruby 2.2.1 includes the shared tokenization fix, Inkling logit comparisons and aberthondeleo’s Qwen optimizations. The [upstream README](README.upstream.md), full Git history and [original MIT license](LICENSES/MIT.txt) are preserved here.
+
+When reporting a result, cite the downstream commit or release, the upstream base and the [research record](https://github.com/AIndoria/gfx906-research#research-index) for the experiment. See [providing source](NOTICE.md#providing-source) before distributing builds or hosting a modified server.
 
 ## Build from this checkout
 

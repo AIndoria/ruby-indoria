@@ -27,6 +27,12 @@ chunks after it, and a short prompt never reaches the second.
 
 One change a commit, with the measured effect in the message.
 
-## Licence
+## Licensing
 
-Contributions are accepted under the repository's [MIT licence](LICENSE).
+You retain copyright in your original work. By contributing, you agree to the terms of the [component you change](NOTICE.md#which-terms-apply) and confirm that you have the right to contribute under those terms. No copyright assignment or separate CLA is required.
+
+- Submit changes to the MIT components under MIT. This also applies to general fixes, kernel improvements and hardware support intended for submission to [upstream Ruby](https://github.com/G0ldd1/ruby-gfx906).
+- Submit new downstream features under AGPL-3.0-only. We need separate permission before offering a contributor’s AGPL-only work to upstream under MIT.
+- In mixed files, split the upstreamable change into a separate commit. Identify its SHA in the pull request and explicitly offer that change under MIT. Keep downstream dependencies out of that commit. Preserve existing license notices and record the source of borrowed code.
+
+For a new file, mark the applicable license with an SPDX identifier. If a boundary is unclear, describe the affected portions in the pull request so we can settle the terms before merging.

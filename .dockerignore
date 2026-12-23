@@ -2,6 +2,13 @@
 # (models, logs, scripts/local.env, profiler output, notes) never do.
 *
 !CMakeLists.txt
+!LICENSE
+!NOTICE.md
+!CITATION.cff
+!LICENSES/MIT.txt
+!LICENSES/Apache-2.0.txt
+!experiments/resident/resident.h
+!experiments/resident/page.h
 !third_party
 !src
 !tools

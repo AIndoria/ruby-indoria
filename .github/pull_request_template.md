@@ -1,5 +1,10 @@
 ## What changed
 
+## Licensing
+
+- [ ] I have the right to submit this change under the [applicable component terms](https://github.com/AIndoria/ruby-indoria/blob/main/NOTICE.md).
+- For upstream-bound changes, identify the commits or files you offer under MIT. Leave blank for downstream-only work.
+
 ## Measured effect
 
 | File | Metric | Before | After |
