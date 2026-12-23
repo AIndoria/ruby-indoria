@@ -56,6 +56,8 @@
 #include <atomic>
 #include <sys/stat.h>
 #include <condition_variable>
+#include <map>
+#include <random>
 #include <deque>
 #include <thread>
 #include <chrono>
@@ -225,6 +227,8 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
 
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
+    bool prepare_root=false, cloned=false;
+    std::shared_ptr<Job> parent;
     std::unique_ptr<Sampler> resume_sampler;
     std::vector<int32_t> T;
     std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
@@ -2929,6 +2933,78 @@ private:
         return true;
     }
 
+// Only the scheduler thread manipulates device page ownership. Clients hold
+// job handles, never slot numbers. A retired parent cannot be forked again.
+public:
+    void submit_worker(const std::shared_ptr<Job> &j) {
+        std::lock_guard<std::mutex> lock(qm_);
+        q_.push_back(j);
+        qcv_.notify_one();
+    }
+    void retire_worker(const std::shared_ptr<Job> &j) {
+        std::lock_guard<std::mutex> lock(qm_);
+        j->r.gone->store(true);
+        qcv_.notify_one();
+    }
+private:
+    // A completed prepare owns its slot until retirement. Children retain
+    // their tables independently and release them when generation stops.
+    std::shared_ptr<Job> roots_[8];
+    bool retiring() const {
+        for (const auto &r:roots_) if (r && r->gone()) return true;
+        return false;
+    }
+    void release_worker(unsigned s) {
+        auto &ids=tables_[s];
+        auto &slot=S_[s];
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        // The last page is always private. Even an aligned prepare is
+        // shortened by a token so slot reuse never needs a free page.
+        const auto tail=ids.back();
+        ids.pop_back();
+        for (auto page:ids) {
+            bool live=false;
+            for (unsigned t=0;t<tables_.size();++t) if (t!=s &&
+                std::find(tables_[t].begin(),tables_[t].end(),page)!=tables_[t].end()) {
+                live=true;
+                break;
+            }
+            if (!live) spare_.push_back(page);
+        }
+        ids.assign(1,tail);
+        slot.ck->clear(); slot.cur.clear(); slot.cur_imgs.clear();
+        m_->bind_pages({s,ids,0,256});
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        roots_[s].reset();
+        trace("reclaim",s,spare_.size());
+    }
+    bool fork_pages(unsigned s,Job &j,int need) {
+        unsigned src=0;
+        while (src<tables_.size() && roots_[src]!=j.parent) ++src;
+        if (src==tables_.size() || j.parent->gone()) return false;
+        auto &from=S_[src].cur;
+        const size_t n=from.size(),common=n/256,total=(need+255)/256;
+        if (!n || !(n%256) || n>=j.T.size() || !std::equal(from.begin(),from.end(),j.T.begin()))
+            return false;
+        auto &ids=tables_[s];
+        const auto &shared=tables_[src];
+        if (total-common>ids.size()+spare_.size()) return false;
+        G9_CK(hipStreamSynchronize(m_->stream()));
+        // Reserve capacity before replacing the idle destination.
+        auto &dest=S_[s];
+        dest.cur=from;
+        dest.cur_imgs.clear();
+        dest.ck->clear();
+        while(ids.size()>total-common){ spare_.push_back(ids.back());ids.pop_back(); }
+        while(ids.size()<total-common){ ids.push_back(spare_.back());spare_.pop_back(); }
+        ids.insert(ids.begin(),shared.begin(),shared.begin()+common);
+        j.cloned=true;
+        resident::Pool::View original{src,shared,n,unsigned(shared.size()*256)};
+        m_->bind_pages({s,ids,n,unsigned(total*256)},&original);
+        trace("fork",s,n,common);
+        return true;
+    }
+
     // Private, elastic histories. A reservation is made before touching
     // the sampler or checkpoint. An exhausted pool leaves both jobs intact.
     std::vector<std::vector<resident::Page>> tables_;
@@ -2964,7 +3040,14 @@ private:
         S.reading = false;
         S.requested.clear();
         S.cuts.clear();
-        release_unused(s);
+        if (j.cloned) release_worker(s);
+        else {
+            release_unused(s);
+            if (j.prepare_root && !j.gone() && j.err.empty() && j.out.finish=="prepared") {
+                G9_CK(hipStreamSynchronize(m_->stream()));
+                roots_[s]=S.job;
+            }
+        }
         publish(j, "", true);
         S.job.reset();
         S.smp.reset();
@@ -2981,8 +3064,9 @@ private:
         out.n_prompt = N;
         out.finish = "length";
         S.max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
-        if(!grant(s,N+std::max(0,S.max_new)+8)){
-            j.err="insufficient free history pages for prompt and reply";
+        const int need=N+std::max(0,S.max_new)+8;
+        if(j.parent ? !fork_pages(s,j,need) : !grant(s,need)){
+            j.err=j.parent ? "fork unavailable" : "insufficient free history pages for prompt and reply";
             publish(j,"",true);
             S.job.reset();
             return;
@@ -3010,7 +3094,7 @@ private:
         while (L < S.cur.size() && L < T.size() && S.cur[L] == T[L]) ++L;
         L = std::min(L, img_agree(S.cur_imgs, req, L));
         if (!r.imgs.empty()) L = uncut(L);
-        if (archive_) {
+        if (archive_ && !j.parent && !j.prepare_root) {
             auto then=clk::now();
             swap_chat(S,s,L);
             trace("archive",s,archive_->bytes_used() >> 20,archive_->pinned_bytes() >> 20,
@@ -3105,6 +3189,12 @@ private:
         g_pf.end(s);
         S.cur_imgs = std::move(S.requested);
         S.reading = false;
+        if (j.prepare_root) {
+            S.done=true;
+            S.t1=clk::now();
+            out.finish="prepared";
+            return;
+        }
         S.smp = std::make_unique<Sampler>(r.sp, m.n_vocab());
         if (r.grammar) S.smp->set_tool_grammar(*tx, *r.grammar);
         static const bool topk_env = !getenv("G9_INK_TOPK") || atoi(getenv("G9_INK_TOPK")) != 0;
@@ -3178,16 +3268,18 @@ private:
             {
                 std::unique_lock<std::mutex> lk(qm_);
                 auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
-                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy(); });
+                qcv_.wait(lk, [&] { return stop_ || !q_.empty() || busy() || retiring(); });
                 if (stop_) return;
+                for (unsigned r=0;r<tables_.size();++r)
+                    if (roots_[r] && roots_[r]->gone()) release_worker(r);
                 while (!q_.empty()) {
-                    if (target_ms_ && q_.front()->gone()) {
+                    if (q_.front()->gone()) {
                         auto j=q_.front();q_.pop_front();
                         j->out.finish="cancelled"; publish(*j,"",true); continue;
                     }
                     int best = -1; size_t bl = 0;
                     for (int s = 0; s < (int) S_.size(); ++s) {
-                        if (S_[s].job) continue;
+                        if (S_[s].job || roots_[s]) continue;
                         size_t L = 0;
                         const auto & c = S_[s].cur; const auto & T = q_.front()->T;
                         while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
@@ -3195,6 +3287,18 @@ private:
                         if (archive_ && q_.front()->r.imgs.empty() && (L < c.size() || L == T.size()))
                             L = S_[s].ck->longest({T.begin(), T.begin()+std::min(L,T.size()-1)});
                         if (best < 0 || L > bl || (L == bl && S_[s].used < S_[best].used)) { best = s; bl = L; }
+                    }
+                    // Keep one runnable slot. Count prepares admitted in this
+                    // same iteration too, before any of them can finish.
+                    if (q_.front()->prepare_root) {
+                        size_t pinned=0;
+                        for (unsigned k=0;k<S_.size();k++)
+                            pinned+=bool(roots_[k]) || (S_[k].job && S_[k].job->prepare_root);
+                        if (pinned+1>=S_.size()) {
+                            auto j=q_.front(); q_.pop_front();
+                            j->err="reserve one worker slot"; publish(*j,"",true);
+                            continue;
+                        }
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
@@ -4126,6 +4230,8 @@ int main(int argc, char ** argv) {
                                         {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", limit(p)}}}}.dump(),
                         "application/json");
     };
+
+#include "ink-workers.inc"
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
