@@ -76,6 +76,4 @@ I try changes here, publish [measurements and patches](https://github.com/AIndor
 
 I’m [Abe](https://github.com/AIndoria). I maintain this fork and run it on my MI60s. Thanks to [G0ldd1](https://github.com/G0ldd1/ruby-gfx906), who created and maintains [Ruby](README.upstream.md), and to [everyone who contributes to the engine](https://github.com/G0ldd1/ruby-gfx906/graphs/contributors).
 
-I used three AI assistants on this fork. Astra (OpenAI Codex) helped me write, test and profile the code. Lyra reviewed results and suggested experiments, and Ava helped me write the documentation.
-
-[AGPL-3.0-only](LICENSE) · [MIT components and other licenses](NOTICE.md) · [Providing source](NOTICE.md#providing-source) · [Citation](CITATION.cff)
+[AGPL-3.0-only](LICENSE) · [MIT components and other licenses](NOTICE.md) · [Providing source](NOTICE.md#providing-source) · [Citation](CITATION.cff) · [How I used AI](artificial.md)
