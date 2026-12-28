@@ -1,44 +1,14 @@
 # ruby-indoria
 
-ruby-indoria is an experimental downstream distribution of [Ruby for AMD gfx906](https://github.com/G0ldd1/ruby-gfx906) for concurrent, long-running inference. The work at Indoria Labs focuses on how an inference server can keep several conversations in memory, reuse computation and stay responsive while other clients read long documents.
+I wanted to keep seven conversations open on one MI60. Most of the time only a few of them are generating anything. Why should the seventh have to read its entire history again just because the other six got a turn?
 
-**[AGPL-3.0-only](LICENSE)** · [MIT components and third-party notices](NOTICE.md) · [How to cite ruby-indoria](CITATION.cff)
+This is my fork of [G0ldd1's Ruby](https://github.com/G0ldd1/ruby-gfx906), an inference engine for AMD gfx906 cards. With Inkling 2 Mini I can keep all seven conversations in VRAM and let up to four write at a time. With Qwen4 two chats can split the same block of memory unevenly and move the boundary as they grow.
 
-## How changes reach a build
-
-The diagram shows the relationship between the upstream project, the contribution fork and downstream builds. A change can ship downstream while its upstream review is still open.
-
-```mermaid
-flowchart TD
-    U["Upstream Ruby · G0ldd1/ruby-gfx906"]
-    F["Contribution fork · AIndoria/ruby-gfx906"]
-    D["ruby-indoria · downstream integration"]
-    P["Private experiments and engineering notes"]
-    R["Public research · AIndoria/gfx906-research"]
-    S["Inference servers and local installations"]
-
-    U -->|Upstream releases| D
-    U -->|Sync changes| F
-    P -->|Experimental implementations| D
-    D -->|Isolate reusable changes| F
-    F -->|Pull requests| U
-    D -->|Publish patches and measurements| R
-    D -->|Versioned builds| S
-```
-
-Use the [contribution fork](https://github.com/AIndoria/ruby-gfx906) to follow patches proposed to upstream. The [public research archive](https://github.com/AIndoria/gfx906-research) records the hardware, software revisions, measurements and limitations behind individual experiments.
-
-## Attribution
-
-G0ldd1 and the Ruby contributors developed the upstream engine. Abhishek "Abe" Indoria ([ORCID](https://orcid.org/0009-0006-6523-4248)) directs the downstream research at Indoria Labs, with AI assistance in implementation, analysis and review.
-
-Nequrim identified the multimodal prefix mismatch in [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54). Ruby 2.2.1 includes the shared tokenization fix, Inkling logit comparisons and aberthondeleo’s Qwen optimizations. The [upstream README](README.upstream.md), full Git history and [original MIT license](LICENSES/MIT.txt) are preserved here.
-
-When reporting a result, cite the downstream commit or release, the upstream base and the [research record](https://github.com/AIndoria/gfx906-research#research-index) for the experiment. See [providing source](NOTICE.md#providing-source) before distributing builds or hosting a modified server.
+I keep [the measurements](https://github.com/AIndoria/gfx906-research) separately, including the time I [tried growing the second conversation backwards](https://github.com/AIndoria/gfx906-research/tree/main/experiments/GFX-006).
 
 ## Build from this checkout
 
-The integration starts at [Ruby v2.2.1](https://github.com/G0ldd1/ruby-gfx906/tree/v2.2.1) (`fca6b04`). Use the [upstream prerequisites](docs/quickstart.md) and a ROCm toolchain targeting gfx906. Run these commands from the repository root.
+`main` starts from [Ruby 2.2.1](https://github.com/G0ldd1/ruby-gfx906/tree/v2.2.1) (`fca6b04`). You'll need CMake 3.21 or newer, Ninja and a ROCm toolchain with gfx906 support. The Docker image in the [upstream quickstart](docs/quickstart.md) runs upstream Ruby. To try these changes, build from the root of this checkout.
 
 ```sh
 cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
@@ -46,31 +16,66 @@ cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --target g9-server g9-inkbatch-test g9-resident g9-pool-lab
 ```
 
-This is a local research build. There is no downstream release image. Upstream performance tables describe upstream builds.
+### Seven Inkling conversations, four writers
+
+Set `MODEL` to the path of your Inkling 2 Mini GGUF. Here's a configuration for a single card with enough VRAM for the model, the page pool and seven sets of working state.
+
+```sh
+G9_INK_POOL_PAGES=1792 G9_INK_WRITERS=4 G9_INK_MS=250 \
+  build/bin/g9-server "$MODEL" --host 127.0.0.1 --slots 7 --ctx 98304 --kv q8_0
+```
+
+The seven chats share **458,752 tokens** of space in 256-token pages. Each chat can use up to 98,304. A short chat leaves more room for the rest, and each keeps its own history.
+
+`G9_INK_MS=250` lets Ruby pause a long prompt to keep other replies moving. On `main`, pick either paged histories or a host archive. [The experimental branch](https://github.com/AIndoria/ruby-indoria/tree/experimental/resident-services-221) supports both together.
+
+### Two Qwen4 conversations
+
+For Qwen4, set `MODEL` to the Qwen4 GGUF and run this server on its own.
+
+```sh
+G9_QWEN_POOL=1 build/bin/g9-server "$MODEL" --host 127.0.0.1 \
+  --ctx 262144 --slots 2 --mtp 2 --kv q8_0
+```
+
+Ruby splits **262,144 cache positions** between the two chats. If you paste a book into one and ask a short question in the other, the book can take up most of the space. Ruby leaves room for both replies. If you get HTTP 409 or see `context_pool_full` in a stream, try a shorter prompt or lower `max_tokens`.
+
+This mode uses one card and a model with MTP support. Leave the host archive, static split and detached reader off. [How the cache moves](docs/indoria-context.md)
 
 ## Try four workers on one report
 
-The [resident services branch](https://github.com/AIndoria/ruby-indoria/tree/experimental/resident-services-221) adds an experimental HTTP interface for investigators that start with the same evidence. Switch to that branch before building the server. The [setup instructions](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/docs/indoria-context.md#shared-inkling-workers) and [Python example](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/examples/shared_workers.py) show how one authenticated client can prepare a report, fork four private assignments, collect answers and retire the handles.
+What if four requests actually *do* start with the same document? In [this example](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/examples/shared_workers.py) the report contains four code words. Each worker has to find the one for its station.
 
-On an MI60, each worker reused 1,043 prompt tokens. Four full pages stayed shared, with the last 19 tokens copied into each private tail. All four workers found their assigned code words after the parent retired. This short, synthetic example tests ownership and reuse. It grants no tool permissions.
+On my MI60 all four got their word right. Each reused 1,043 prompt tokens, even after I retired the parent. The workers shared four complete pages and each got its own copy of the last 19 tokens.
 
-That branch also supports archiving ordinary paged Inkling histories and letting a Qwen reader finish before moving its cache. The table below describes `main`. For kernel experiments, see [expert grouping against upstream](https://github.com/G0ldd1/ruby-gfx906/pull/77) and [five through eight writers](https://github.com/AIndoria/ruby-indoria/tree/experimental/odd-columns-221).
+The HTTP interface for this example lives on [experimental/resident-services-221](https://github.com/AIndoria/ruby-indoria/tree/experimental/resident-services-221). Switch to that branch **before building** and follow the [worker setup](https://github.com/AIndoria/ruby-indoria/blob/experimental/resident-services-221/docs/indoria-context.md#shared-inkling-workers). It's designed for one trusted client on localhost. The workers answer questions without running tools. That branch also lets a Qwen reader finish before moving its cache.
 
-## What the experiments change
+## Other experiments on main
 
-| Scope | Selection | Effect |
-|---|---|---|
-| Model loading | `G9_WEIGHT_UPLOAD=original` (default), `bounded`, `pageable` or `pipeline` | Compare one full pin, one 8 MiB window, 32 KiB pageable copies and two alternating 8 MiB windows. `G9_LOAD_TIMING=1` prints the actual pin count and timings. |
-| Inkling decode | `G9_INK_GROUP_MASK=3` | Group matching routed experts on the device for both projections. Two writers use pairs. Larger batches use up to four inputs per tile. Force a width with `G9_INK_GROUP=2` or `4`. |
-| Inkling representation | `G9_INK_NV4=1` | Recode supported expert weights at load time. The GGUF stays unchanged. |
-| Inkling history | `G9_INK_POOL_PAGES=1792` | Share a budget of 458,752 full-attention positions between resident requests in 256-token units. `--ctx` still caps each request. |
-| Inkling scheduling | `G9_INK_WRITERS=4` with seven slots | Rotate up to four eligible writers while keeping seven histories resident. Quick edits and checkpoint trimming have independent switches, `G9_INK_QUICK_EDIT=1` and `G9_INK_TRIM=1`. |
-| Qwen4 history | `G9_QWEN_POOL=1` with `--ctx 262144 --slots 2 --mtp 2 --kv q8_0` | Interpret context as a combined budget. The server reserves room for generation before moving the boundary. No host archive, static split or detached reader in this mode. |
+| What to try | Settings |
+|---|---|
+| Load weights without pinning the whole buffer | `G9_WEIGHT_UPLOAD=original` (default) pins once. `bounded` uses one 8 MiB window, `pageable` copies 32 KiB at a time and `pipeline` alternates two 8 MiB windows. Set `G9_LOAD_TIMING=1` to print timings and pin counts. |
+| Reuse expert weights across Inkling writers | `G9_INK_GROUP_MASK=3` groups matching experts for both projections. Two writers pair up. Larger batches use up to four inputs per tile. Force a width with `G9_INK_GROUP=2` or `4`. |
+| Recode supported Inkling experts during loading | `G9_INK_NV4=1` leaves the GGUF on disk alone. |
+| Speed up short text edits | Add `G9_INK_QUICK_EDIT=1` to the seven-chat example. When Ruby can reuse the start of a text prompt and has at most 512 tokens left to read, it gets back to the edit after one batch of replies. |
 
-The two bounded loaders can fall back to pageable uploads on pin exhaustion. The pipeline overlaps packing with copies for eligible matrices. Large unsupported layouts may still require a full pageable scratch buffer. These switches govern the model upload path. Other allocations in HIP or the engine have independent policies.
+Both windowed loaders can fall back to pageable uploads if pinning fails. The pipeline overlaps packing and copying where it can. Some layouts still need a full scratch buffer. These options only affect weight uploads.
 
-### How to read the capacity numbers
+See [the expert grouping patch in Ruby](https://github.com/G0ldd1/ruby-gfx906/pull/77) and the separate [five to eight writer experiments](https://github.com/AIndoria/ruby-indoria/tree/experimental/odd-columns-221).
 
-If one Qwen request reserves 163,840 positions, 98,304 remain for the other. Increasing the first reservation can move live rows of the second request. Its logical positions and model weights stay put. A conflicting live reservation can produce HTTP 409. Clients should wait or shorten their input before retrying.
+<details>
+<summary>How changes get back to Ruby</summary>
 
-Inkling can instead add a page without moving neighboring histories. A common capacity budget alone does **not** imply that two HTTP requests share document contents. The standalone residency experiment can reference immutable prefix pages across model states. Private tails, sampling, recurrent state and any client permissions remain separate. See [context layout and worker design](docs/indoria-context.md).
+I try changes here, publish [measurements and patches](https://github.com/AIndoria/gfx906-research) and send individual fixes upstream from [my contribution fork](https://github.com/AIndoria/ruby-gfx906).
+
+![Upstream releases and private experiments feed ruby-indoria. Reusable changes go back through the contribution fork. Local servers run the builds.](docs/ruby-indoria.svg)
+
+</details>
+
+## Credits
+
+I’m [Abe](https://github.com/AIndoria). I maintain this fork and run it on my MI60s. Thanks to [G0ldd1](https://github.com/G0ldd1/ruby-gfx906), who created and maintains [Ruby](README.upstream.md), and to [everyone who contributes to the engine](https://github.com/G0ldd1/ruby-gfx906/graphs/contributors).
+
+I used three AI assistants on this fork. Astra (OpenAI Codex) helped me write, test and profile the code. Lyra reviewed results and suggested experiments, and Ava helped me write the documentation.
+
+[AGPL-3.0-only](LICENSE) · [MIT components and other licenses](NOTICE.md) · [Providing source](NOTICE.md#providing-source) · [Citation](CITATION.cff)

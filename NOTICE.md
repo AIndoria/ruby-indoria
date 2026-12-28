@@ -1,12 +1,10 @@
-# ruby-indoria licensing and attribution
+# Licenses
 
 Copyright (c) 2026 Abhishek "Abe" Indoria
 
-This notice covers original work in ruby-indoria owned by Abhishek "Abe" Indoria of Indoria Labs. Other authors retain their rights.
+You may redistribute and modify the software covered by the [GNU Affero General Public License, version 3 only](LICENSE) under its terms. It comes without any warranty, including the implied warranties of merchantability and fitness for a particular purpose.
 
-You may redistribute and modify the software covered by the [GNU Affero General Public License, version 3 only](LICENSE) under its terms. It comes without any warranty, including the implied warranties of merchantability and fitness for a particular purpose. The table below identifies the applicable terms for each component.
-
-ruby-indoria is a modified distribution of [Ruby](https://github.com/G0ldd1/ruby-gfx906) by G0ldd1 and contributors. On December 22, 2026, we adopted the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`) for the combined distribution. Changes since [Ruby 2.2.1](https://github.com/G0ldd1/ruby-gfx906/tree/v2.2.1) include shared expert projections, pipelined weight loading, interruptible prompt processing, conversation archival and elastic context allocation.
+ruby-indoria is my fork of [Ruby](https://github.com/G0ldd1/ruby-gfx906) by G0ldd1 and contributors. On December 22, 2026, I adopted `AGPL-3.0-only` for ruby-indoria as a whole. Changes since [Ruby 2.2.1](https://github.com/G0ldd1/ruby-gfx906/tree/v2.2.1) include shared expert projections, pipelined weight loading, interruptible prompt processing, conversation archival and elastic context allocation.
 
 ## Which terms apply?
 

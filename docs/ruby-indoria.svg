@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 490" width="900" height="490" role="img" aria-labelledby="title desc">
+  <title id="title">Where ruby-indoria fits</title>
+  <desc id="desc">I build ruby-indoria from upstream Ruby releases and private experiments. I publish results and patches in gfx906-research and use the AIndoria/ruby-gfx906 fork for pull requests to upstream. Local servers run builds of ruby-indoria.</desc>
+  <defs>
+    <marker id="tip" orient="auto" markerWidth="9" markerHeight="9" refX="8" refY="4" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8Z" fill="#486579"/>
+    </marker>
+    <style>
+      text {font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;text-anchor:middle;fill:#172e40}
+      .nodes {fill:#fff;stroke:#bccdd4;stroke-width:1.5}
+      .repo {font-size:21px;font-weight:650}
+      .role {font-size:16px;fill:#506677}
+      .routes {stroke:#486579;stroke-width:2;fill:none;marker-end:url(#tip)}
+      .label {font-size:16px;font-weight:500;fill:#334f63}
+    </style>
+  </defs>
+  <rect width="900" height="490" rx="18" fill="#f4f8f9"/>
+  <g class="nodes">
+    <rect x="28" y="26" width="308" height="82" rx="12"/>
+    <rect x="564" y="26" width="308" height="82" rx="12"/>
+    <rect x="28" y="200" width="308" height="90" rx="12" fill="#075d55" stroke="#075d55"/>
+    <rect x="564" y="204" width="308" height="82" rx="12" stroke-dasharray="6 4"/>
+    <rect x="28" y="382" width="308" height="82" rx="12"/>
+    <rect x="564" y="382" width="308" height="82" rx="12"/>
+  </g>
+  <g class="repo">
+    <text x="182" y="61">G0ldd1/ruby-gfx906</text>
+    <text x="718" y="61">AIndoria/ruby-gfx906</text>
+    <text x="182" y="240" style="fill:white;font-size:26px">ruby-indoria</text>
+    <text x="718" y="239">Private experiments</text>
+    <text x="182" y="417">Local installations</text>
+    <text x="718" y="417">gfx906-research</text>
+  </g>
+  <g class="role">
+    <text x="182" y="86">Upstream Ruby</text>
+    <text x="718" y="86">My contribution fork</text>
+    <text x="182" y="267" style="fill:#ceeee8">My downstream build</text>
+    <text x="718" y="264">Prototypes and lab notes</text>
+    <text x="182" y="442">Inference servers</text>
+    <text x="718" y="442">Reports, data and patches</text>
+  </g>
+  <g class="routes">
+    <path d="M337 51H561"/>
+    <path d="M563 84H339"/>
+    <path d="M182 109V197"/>
+    <path d="M337 220H385Q397 220 397 208V168Q397 156 409 156H706Q718 156 718 144V111"/>
+    <path d="M563 266H339"/>
+    <path d="M182 291V379"/>
+    <path d="M282 291V324Q282 336 294 336H706Q718 336 718 348V379"/>
+  </g>
+  <g class="label">
+    <text x="450" y="43">Sync</text>
+    <text x="450" y="104">Pull requests</text>
+    <text x="118" y="159">Releases</text>
+    <text x="554" y="145">Reusable changes</text>
+    <text x="450" y="256">Try a change</text>
+    <text x="131" y="340">Builds</text>
+    <text x="502" y="325">Publish results</text>
+  </g>
+</svg>
